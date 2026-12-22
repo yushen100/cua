@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.22.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.0...cua-spacesd-v0.22.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **deps:** bump rustls, cookie, and patchable Rust security deps ([#10042](https://github.com/trycua/cua/issues/10042)) ([adae146](https://github.com/trycua/cua/commit/adae146406f66b59243fe5e0803ceddd49150b6c))
+
+## [0.22.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.21.0...cua-spacesd-v0.22.0) (2026-12-22)
+
+
+### Features
+
+* **cua-relay:** add pinned CORS and Cua Live companion phone routes ([#9987](https://github.com/trycua/cua/issues/9987)) ([053a8be](https://github.com/trycua/cua/commit/053a8be47daa2f89797cba39cd8fc9274dbd6b32))
+
 ## [0.21.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.20.0...cua-spacesd-v0.21.0) (2026-12-21)
 
 
