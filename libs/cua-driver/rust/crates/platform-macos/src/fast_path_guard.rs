@@ -9,14 +9,11 @@
 //! nothing is recorded.
 
 use crate::ax::bindings::{
-    copy_children, copy_element_attr, copy_string_attr, element_screen_rect,
-    kAXErrorInvalidUIElement, AXUIElementCopyAttributeValue, AXUIElementCopyElementAtPosition,
-    AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
+    ancestry, copy_children, copy_element_attr, copy_string_attr, element_screen_rect,
+    kAXErrorInvalidUIElement, read_attr, string_of, AXUIElementRef, Ax,
 };
 use crate::ax::tree::{title_element_text, title_or_title_element, AXNode};
 use crate::windows::WindowCover;
-use core_foundation::base::{CFEqual, CFRelease, CFTypeRef, TCFType};
-use core_foundation::string::CFString;
 use cua_driver_core::desktop_state::{desktop, Dispatch};
 use cua_driver_core::fast_path::{
     self as fp,
@@ -128,27 +125,31 @@ pub fn read_image(
 }
 
 /// Record only the window fingerprint (tree-only reads).
-pub fn record_window(store: &GuardStore, session: Option<&str>, pid: i32, window_id: u32) {
+pub(crate) fn record_window(
+    store: &GuardStore,
+    session: Option<&str>,
+    pid: i32,
+    window: &crate::windows::WindowDescription,
+) {
     if !fp::mode().checks() {
         return;
     }
-    if let Some(info) = crate::windows::window_info_by_id(window_id) {
-        let scale = store
-            .window(session, pid, u64::from(window_id))
-            .map(|w| w.scale)
-            .unwrap_or(0.0);
-        let b = info.bounds;
-        store.put_window(
-            session,
+    let window_id = u64::from(window.window_id);
+    let scale = store
+        .window(session, pid, window_id)
+        .map(|w| w.scale)
+        .unwrap_or(0.0);
+    let b = &window.bounds;
+    store.put_window(
+        session,
+        pid,
+        WindowFingerprint {
+            window_id,
             pid,
-            WindowFingerprint {
-                window_id: u64::from(window_id),
-                pid,
-                frame: Rect::new(b.x, b.y, b.width, b.height),
-                scale,
-            },
-        );
-    }
+            frame: Rect::new(b.x, b.y, b.width, b.height),
+            scale,
+        },
+    );
 }
 
 // ── Act time: live reads ─────────────────────────────────────────────────
@@ -158,16 +159,10 @@ pub fn record_window(store: &GuardStore, session: Option<&str>, pid: i32, window
 /// # Safety
 /// `element` must be a retained, live-or-dead `AXUIElementRef`.
 unsafe fn observe(element: AXUIElementRef) -> ElementObservation {
-    let attr = CFString::new("AXRole");
-    let mut value: CFTypeRef = std::ptr::null();
-    let err = AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value);
-    if err == kAXErrorInvalidUIElement {
-        return ElementObservation::default();
-    }
-    if !value.is_null() {
-        CFRelease(value);
-    }
-    let role = copy_string_attr(element, "AXRole");
+    let role = match read_attr(element, "AXRole") {
+        Err(error) if error == kAXErrorInvalidUIElement => return ElementObservation::default(),
+        role => role.ok().flatten().as_ref().and_then(string_of),
+    };
     let description = copy_string_attr(element, "AXDescription");
     let title = title_or_title_element(
         copy_string_attr(element, "AXTitle").as_deref(),
@@ -190,41 +185,15 @@ unsafe fn observe(element: AXUIElementRef) -> ElementObservation {
     }
 }
 
-/// Hit-test `pid` at a screen point with a short timeout. Retained result.
-unsafe fn hit_test(pid: i32, x: f64, y: f64) -> Option<AXUIElementRef> {
-    let app = AXUIElementCreateApplication(pid);
-    if app.is_null() {
-        return None;
-    }
-    AXUIElementSetMessagingTimeout(app, CHECK_TIMEOUT_S);
-    let mut element = std::ptr::null_mut();
-    let err = AXUIElementCopyElementAtPosition(app, x as f32, y as f32, &mut element);
-    CFRelease(app as CFTypeRef);
-    (err == 0 && !element.is_null()).then_some(element)
+/// Hit-test `pid` at a screen point with a short timeout.
+fn hit_test(pid: i32, x: f64, y: f64) -> Option<Ax> {
+    Ax::app_within(pid, CHECK_TIMEOUT_S)?.at(x, y)
 }
 
 /// Whether `hit` is `target` or a descendant within a few ancestors.
 pub(crate) unsafe fn is_self_or_ancestor(hit: AXUIElementRef, target: AXUIElementRef) -> bool {
-    let mut current = hit;
-    let mut owned: Vec<AXUIElementRef> = Vec::new();
-    let mut found = false;
-    for _ in 0..=MAX_ANCESTORS {
-        if CFEqual(current as CFTypeRef, target as CFTypeRef) != 0 {
-            found = true;
-            break;
-        }
-        match copy_element_attr(current, "AXParent") {
-            Some(parent) => {
-                owned.push(parent);
-                current = parent;
-            }
-            None => break,
-        }
-    }
-    for p in owned {
-        CFRelease(p as CFTypeRef);
-    }
-    found
+    Ax::retain(target)
+        .is_some_and(|target| ancestry(hit, MAX_ANCESTORS + 1).any(|element| element == target))
 }
 
 /// How many `AXParent` hops upward from an `AXLink` may match an enclosing text
@@ -239,12 +208,11 @@ fn is_link_text_container_role(role: &str) -> bool {
 /// Whether `hit` is a tightly bounded enclosing text container of `link`
 /// without crossing any generic layout or clipping container (`AXGroup`,
 /// `AXScrollArea`, `AXSheet`, `AXWindow`, `AXWebArea`, etc.).
-fn is_enclosing_link_text<E>(
+fn is_enclosing_link_text<E: PartialEq>(
     hit: &E,
     link: &E,
     mut parent: impl FnMut(&E) -> Option<E>,
     mut role: impl FnMut(&E) -> Option<String>,
-    mut same: impl FnMut(&E, &E) -> bool,
 ) -> bool {
     let mut next = parent(link);
     for _ in 0..MAX_LINK_TEXT_ANCESTORS {
@@ -257,7 +225,7 @@ fn is_enclosing_link_text<E>(
         if !is_link_text_container_role(&current_role) {
             return false;
         }
-        if same(&current, hit) {
+        if &current == hit {
             return true;
         }
         next = parent(&current);
@@ -271,31 +239,14 @@ fn is_enclosing_link_text<E>(
 /// For inline SwiftUI `AXLink` nodes, `AXUIElementCopyElementAtPosition` often
 /// returns the enclosing `AXStaticText` instead of the `AXLink` child itself.
 unsafe fn is_link_text_ancestor(hit: AXUIElementRef, link: AXUIElementRef) -> bool {
-    struct AxRef {
-        ptr: AXUIElementRef,
-        owned: bool,
-    }
-    impl Drop for AxRef {
-        fn drop(&mut self) {
-            if self.owned && !self.ptr.is_null() {
-                unsafe { CFRelease(self.ptr as CFTypeRef) };
-            }
-        }
-    }
-    let hit_ref = AxRef {
-        ptr: hit,
-        owned: false,
-    };
-    let link_ref = AxRef {
-        ptr: link,
-        owned: false,
+    let (Some(hit), Some(link)) = (Ax::retain(hit), Ax::retain(link)) else {
+        return false;
     };
     is_enclosing_link_text(
-        &hit_ref,
-        &link_ref,
-        |node| copy_element_attr(node.ptr, "AXParent").map(|ptr| AxRef { ptr, owned: true }),
-        |node| copy_string_attr(node.ptr, "AXRole"),
-        |a, b| CFEqual(a.ptr as CFTypeRef, b.ptr as CFTypeRef) != 0,
+        &hit,
+        &link,
+        |node| copy_element_attr(**node, "AXParent"),
+        |node| copy_string_attr(**node, "AXRole"),
     )
 }
 
@@ -314,36 +265,14 @@ fn hit_outcome_for_element(
 /// Whether `hit` or one of its ancestors matches the fingerprint's role and
 /// label (pixel clicks carry no reference, only what was seen there).
 unsafe fn matches_fingerprint(hit: AXUIElementRef, want: &ElementFingerprint) -> bool {
-    let mut current = hit;
-    let mut owned: Vec<AXUIElementRef> = Vec::new();
-    let mut found = false;
-    for _ in 0..=MAX_ANCESTORS {
-        let now = observe(current);
-        if now.role.as_deref() == Some(want.role.as_str()) && now.label == want.label {
-            found = true;
-            break;
-        }
-        match copy_element_attr(current, "AXParent") {
-            Some(parent) => {
-                owned.push(parent);
-                current = parent;
-            }
-            None => break,
-        }
-    }
-    for p in owned {
-        CFRelease(p as CFTypeRef);
-    }
-    found
+    ancestry(hit, MAX_ANCESTORS + 1).any(|element| {
+        let now = observe(*element);
+        now.role.as_deref() == Some(want.role.as_str()) && now.label == want.label
+    })
 }
 
 unsafe fn hit_info(hit: AXUIElementRef) -> HitInfo {
     let o = observe(hit);
-    let children = copy_children(hit);
-    let child_count = children.len();
-    for c in children {
-        CFRelease(c as CFTypeRef);
-    }
     HitInfo {
         is_window: o.role.as_deref() == Some("AXWindow"),
         role: o.role,
@@ -351,7 +280,7 @@ unsafe fn hit_info(hit: AXUIElementRef) -> HitInfo {
         has_value: copy_string_attr(hit, "AXValue").is_some_and(|v| !v.trim().is_empty()),
         has_identifier: o.identifier.is_some(),
         frame: o.frame,
-        child_count: Some(child_count),
+        child_count: Some(copy_children(hit).len()),
     }
 }
 
@@ -362,7 +291,19 @@ unsafe fn hit_info(hit: AXUIElementRef) -> HitInfo {
 /// it, and foreground delivery raises the window first, so that is checked
 /// after activation by [`ensure_uncovered`].
 fn window_observation(window_id: u32, want: &WindowFingerprint) -> WindowObservation {
-    let Some(info) = crate::windows::describe_window(window_id) else {
+    window_observation_with(
+        crate::windows::describe_window(window_id),
+        want,
+        crate::windows::on_current_space_for_description,
+    )
+}
+
+fn window_observation_with(
+    info: Option<crate::windows::WindowDescription>,
+    want: &WindowFingerprint,
+    on_current_space: impl FnOnce(&crate::windows::WindowDescription) -> Option<bool>,
+) -> WindowObservation {
+    let Some(info) = info else {
         return WindowObservation {
             exists: false,
             pid: want.pid,
@@ -374,14 +315,14 @@ fn window_observation(window_id: u32, want: &WindowFingerprint) -> WindowObserva
         };
     };
     let b = &info.bounds;
+    let visible = info.is_on_screen && on_current_space(&info) != Some(false);
     WindowObservation {
         exists: true,
         pid: info.pid,
         frame: Rect::new(b.x, b.y, b.width, b.height),
         // A scale change shows as a size change in pixels; points are enough.
         scale: want.scale,
-        visible: info.is_on_screen
-            && crate::windows::window_on_current_space_by_id(window_id) != Some(false),
+        visible,
         pid_at_point: None,
         covered_at_point: None,
     }
@@ -607,7 +548,7 @@ pub(crate) fn guard_element(
     store: &GuardStore,
     pid: i32,
     window_id: u32,
-    args: &Value,
+    (snapshot_id, index): (u32, usize),
     element_ptr: usize,
     target: &crate::ax::snapshot::ClickTarget<'_>,
     pixel: bool,
@@ -619,16 +560,6 @@ pub(crate) fn guard_element(
         };
     }
     let started = Instant::now();
-    let token = args
-        .get("element_token")
-        .and_then(Value::as_str)
-        .and_then(cua_driver_core::element_token::parse_token);
-    let Some((snapshot_id, index)) = token else {
-        return Outcome::Proceed {
-            summary: None,
-            relocate: None,
-        };
-    };
     let Some((_, _, want)) = store.element(snapshot_id, index) else {
         // Read before the flag was on: nothing to compare.
         return Outcome::Proceed {
@@ -656,15 +587,11 @@ pub(crate) fn guard_element(
             now.frame.map(|f| {
                 let (cx, cy) = f.center();
                 match hit_test(pid, cx, cy) {
-                    Some(h) => {
-                        let out = hit_outcome_for_element(
-                            &identity.role,
-                            is_self_or_ancestor(h, element),
-                            || is_link_text_ancestor(h, element),
-                        );
-                        CFRelease(h as CFTypeRef);
-                        out
-                    }
+                    Some(h) => hit_outcome_for_element(
+                        &identity.role,
+                        is_self_or_ancestor(*h, element),
+                        || is_link_text_ancestor(*h, element),
+                    ),
                     None => HitOutcome::Nothing,
                 }
             })
@@ -741,7 +668,7 @@ pub async fn guard_pixel(
             }
         }
         let hit = hit_test(pid, screen.0, screen.1);
-        let info = hit.map(|h| hit_info(h));
+        let info = hit.as_ref().map(|h| hit_info(**h));
         let window_rect = window_fp
             .map(|w| w.frame)
             .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
@@ -757,10 +684,8 @@ pub async fn guard_pixel(
         // Rich target the agent saw in the tree: the element there now must
         // be the one it saw (or contain the hit).
         if class == TargetClass::Rich {
-            if let (Some(want), Some(h)) = (seen.as_ref(), hit) {
-                let ok = matches_fingerprint(h, want);
-                CFRelease(h as CFTypeRef);
-                let v = if ok {
+            if let (Some(want), Some(h)) = (seen.as_ref(), hit.as_ref()) {
+                let v = if matches_fingerprint(**h, want) {
                     Verdict::Ok
                 } else {
                     Verdict::refuse(
@@ -774,9 +699,6 @@ pub async fn guard_pixel(
                 };
                 return (v, Some(class), "ax", 1.0);
             }
-        }
-        if let Some(h) = hit {
-            CFRelease(h as CFTypeRef);
         }
         // Sparse, remote, or a rich point the tree never listed: pixels.
         let Some(read) = image else {
@@ -1110,7 +1032,6 @@ mod tests {
                 &link,
                 |&id| tree[id].parent,
                 |&id| tree[id].role.map(str::to_owned),
-                |a, b| a == b,
             )
         };
 
@@ -1150,6 +1071,113 @@ mod tests {
                 panic!("must not check enclosing text for non-link")
             }),
             HitOutcome::Other
+        );
+    }
+
+    #[test]
+    fn window_observation_reuses_single_description_and_preserves_refusals() {
+        let want = WindowFingerprint {
+            window_id: 7,
+            pid: 42,
+            frame: Rect::new(10.0, 20.0, 800.0, 600.0),
+            scale: 2.0,
+        };
+        let desc = |pid, is_on_screen, x, y, width, height| crate::windows::WindowDescription {
+            window_id: 7,
+            pid,
+            app_name: "App".into(),
+            title: "Main".into(),
+            bounds: crate::windows::WindowBounds {
+                x,
+                y,
+                width,
+                height,
+            },
+            layer: 0,
+            is_on_screen,
+            alpha: 1.0,
+        };
+
+        // Missing window skips space lookup and refuses.
+        let missing = window_observation_with(None, &want, |_| {
+            panic!("missing window must not query Space membership")
+        });
+        assert_eq!(
+            verify_window(&want, &missing, PointerDelivery::Background),
+            Verdict::refuse(Reason::WindowChanged, "the window is gone")
+        );
+
+        // Off-screen window skips space lookup and refuses as NotVisible.
+        let off_screen = window_observation_with(
+            Some(desc(42, false, 10.0, 20.0, 800.0, 600.0)),
+            &want,
+            |_| panic!("off-screen window must not query Space membership"),
+        );
+        assert_eq!(
+            verify_window(&want, &off_screen, PointerDelivery::Background),
+            Verdict::refuse(
+                Reason::NotVisible,
+                "the window is minimized or not on screen"
+            )
+        );
+
+        // Off-Space window calls space lookup once on the existing description.
+        let mut space_calls = 0usize;
+        let off_space = window_observation_with(
+            Some(desc(42, true, 10.0, 20.0, 800.0, 600.0)),
+            &want,
+            |info| {
+                space_calls += 1;
+                assert_eq!(info.window_id, 7);
+                Some(false)
+            },
+        );
+        assert_eq!(space_calls, 1);
+        assert_eq!(
+            verify_window(&want, &off_space, PointerDelivery::Background),
+            Verdict::refuse(
+                Reason::NotVisible,
+                "the window is minimized or not on screen"
+            )
+        );
+
+        // Foreign PID refuses as WindowChanged.
+        let foreign = window_observation_with(
+            Some(desc(99, true, 10.0, 20.0, 800.0, 600.0)),
+            &want,
+            |_| Some(true),
+        );
+        assert_eq!(
+            verify_window(&want, &foreign, PointerDelivery::Background),
+            Verdict::refuse(
+                Reason::WindowChanged,
+                "the window belongs to another process now"
+            )
+        );
+
+        // Resized window refuses on both background and screen delivery.
+        let resized = window_observation_with(
+            Some(desc(42, true, 10.0, 20.0, 640.0, 480.0)),
+            &want,
+            |_| Some(true),
+        );
+        assert_eq!(
+            verify_window(&want, &resized, PointerDelivery::Background),
+            Verdict::refuse(
+                Reason::WindowChanged,
+                "the window was 800x600 and is now 640x480"
+            )
+        );
+
+        // Moved window refuses on foreground (screen) delivery.
+        let moved = window_observation_with(
+            Some(desc(42, true, 100.0, 200.0, 800.0, 600.0)),
+            &want,
+            |_| Some(true),
+        );
+        assert_eq!(
+            verify_window(&want, &moved, PointerDelivery::Screen),
+            Verdict::refuse(Reason::WindowChanged, "the window moved")
         );
     }
 }

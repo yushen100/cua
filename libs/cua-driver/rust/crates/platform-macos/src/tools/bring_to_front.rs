@@ -24,7 +24,9 @@ use serde_json::{json, Value};
 
 use super::process_exists;
 use crate::ax::bindings::raise_exact_window_of_pid;
-use crate::windows::{overlap_area, WindowBounds, WindowInfo};
+use crate::windows::{
+    is_description_indicator_shaped, overlap_area, WindowBounds, WindowDescription,
+};
 
 const VERIFY_TIMEOUT: Duration = Duration::from_millis(900);
 const VERIFY_POLL: Duration = Duration::from_millis(20);
@@ -156,6 +158,25 @@ impl ExactWindowObservation {
             && self.exact_window_focused(window_id)
             && self.exact_window_front_in_process_on_display(window_id)
     }
+
+    fn failing_predicates(self, pid: i32, window_id: u32) -> Vec<&'static str> {
+        let mut failing = Vec::with_capacity(4);
+        if !self.process_activated(pid) {
+            failing.push("process_activated");
+        }
+        if !self.exact_window_focused(window_id) {
+            failing.push("focused");
+        }
+        if !self.exact_window_front_in_process_on_display(window_id) {
+            failing.push("front_in_process_on_display");
+        }
+        if self.timed_out && failing.is_empty() {
+            // The last read met every live predicate, but verification stopped
+            // before a second independent observation confirmed stability.
+            failing.push("stability_confirmed");
+        }
+        failing
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,8 +233,9 @@ fn display_holding(bounds: &WindowBounds, displays: &[WindowBounds]) -> Option<u
         .map(|(index, _)| index)
 }
 
+/// `windows` is in WindowServer front-to-back order.
 fn front_window_of_process_on_target_display(
-    windows: &[WindowInfo],
+    windows: &[WindowDescription],
     displays: &[WindowBounds],
     pid: i32,
     window_id: u32,
@@ -222,27 +244,22 @@ fn front_window_of_process_on_target_display(
     let target_display = display_holding(&target.bounds, displays);
     windows
         .iter()
-        .filter(|window| {
+        .find(|window| {
             window.pid == pid && display_holding(&window.bounds, displays) == target_display
         })
-        .max_by_key(|window| window.z_index)
         .map(|window| window.window_id)
 }
 
-/// The frontmost layer-0 window above `window_id` that overlaps it, from the
-/// same window list the desktop pointer guard reads. Bounds alone cannot tell
+/// The frontmost layer-0 window above `window_id` that overlaps it, from a
+/// front-to-back on-screen layer-0 window list. Bounds alone cannot tell
 /// whether it takes pointer events, so it is reported as a possible
 /// obstruction.
-fn occluding_window(windows: &[WindowInfo], window_id: u32) -> Option<Occluder> {
-    let target = windows.iter().find(|w| w.window_id == window_id)?;
-    windows
+fn occluding_window(windows: &[WindowDescription], window_id: u32) -> Option<Occluder> {
+    let target_index = windows.iter().position(|w| w.window_id == window_id)?;
+    let target = &windows[target_index];
+    windows[..target_index]
         .iter()
-        .filter(|w| {
-            w.window_id != window_id
-                && w.z_index > target.z_index
-                && overlap_area(&w.bounds, &target.bounds) > 0.0
-        })
-        .max_by_key(|w| w.z_index)
+        .find(|w| overlap_area(&w.bounds, &target.bounds) > 0.0)
         .map(|w| Occluder {
             pid: w.pid,
             window_id: w.window_id,
@@ -250,23 +267,26 @@ fn occluding_window(windows: &[WindowInfo], window_id: u32) -> Option<Occluder> 
 }
 
 fn exclude_sharing_indicators(
-    windows: &mut Vec<WindowInfo>,
+    windows: &mut Vec<WindowDescription>,
     pid: i32,
     window_id: u32,
     identify: impl FnOnce() -> std::collections::HashSet<u32>,
 ) {
-    if windows
-        .iter()
-        .any(|window| window.pid == pid && window.window_id != window_id)
-    {
+    if windows.iter().any(|window| {
+        window.pid == pid
+            && window.window_id != window_id
+            && is_description_indicator_shaped(window)
+    }) {
         let indicators = identify();
         windows.retain(|window| window.pid != pid || !indicators.contains(&window.window_id));
     }
 }
 
 fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
-    let mut windows = crate::windows::visible_windows();
-    windows.retain(|window| !crate::cursor::overlay::is_overlay_window(window.window_id));
+    let mut windows = crate::windows::on_screen_descriptions();
+    windows.retain(|window| {
+        window.layer == 0 && !crate::cursor::overlay::is_overlay_window(window.window_id)
+    });
     let occluder = occluding_window(&windows, window_id);
     exclude_sharing_indicators(
         &mut windows,
@@ -277,16 +297,14 @@ fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
     let target_visible_ordinary = windows
         .iter()
         .any(|window| window.pid == pid && window.window_id == window_id && window.layer == 0);
-    let frontmost_ordinary_window_id = windows
-        .iter()
-        .max_by_key(|window| window.z_index)
-        .map(|window| window.window_id);
-    let process_front_window_on_display = front_window_of_process_on_target_display(
-        &windows,
-        &active_display_bounds(),
-        pid,
-        window_id,
-    );
+    let frontmost_ordinary_window_id = windows.first().map(|window| window.window_id);
+    let displays = if windows.iter().filter(|w| w.pid == pid).nth(1).is_some() {
+        active_display_bounds()
+    } else {
+        Vec::new()
+    };
+    let process_front_window_on_display =
+        front_window_of_process_on_target_display(&windows, &displays, pid, window_id);
     ExactWindowObservation {
         workspace_frontmost_pid: crate::apps::frontmost_pid(),
         front_process_matches_target: crate::input::skylight::front_process_matches(pid, window_id),
@@ -396,26 +414,104 @@ fn wait_for_exact_window(
         pid: pid as u32,
         id: window_id.into(),
     };
-    let deadline = Instant::now() + VERIFY_TIMEOUT;
+    wait_for_exact_window_with(
+        target,
+        before,
+        VERIFY_TIMEOUT,
+        Instant::now,
+        || desktop().snapshot(),
+        || observe_exact_window(pid, window_id),
+        |until, predicate| desktop().until(until, predicate),
+    )
+}
+
+fn wait_for_exact_window_with<Now, Snap, Obs, Wait>(
+    target: Window,
+    before: DesktopSnapshot,
+    timeout: Duration,
+    mut now: Now,
+    mut snapshot: Snap,
+    mut observe: Obs,
+    mut wait_until: Wait,
+) -> ExactWindowObservation
+where
+    Now: FnMut() -> Instant,
+    Snap: FnMut() -> DesktopSnapshot,
+    Obs: FnMut() -> ExactWindowObservation,
+    Wait: FnMut(Instant, &mut dyn FnMut(DesktopSnapshot) -> Option<()>) -> Option<()>,
+{
+    let (pid, window_id) = (target.pid as i32, target.id as u32);
+    let deadline = now() + timeout;
     let mut state = Activation::default();
+    let mut race_retry_used = false;
+    let mut confirm_grace_used = false;
     loop {
-        let start = desktop().snapshot();
-        let mut observation = observe_exact_window(pid, window_id);
-        let view = desktop().snapshot();
-        let now = Instant::now();
+        let start = snapshot();
+        let mut observation = observe();
+        let view = snapshot();
+        let current = now();
         // An event racing a multi-source read invalidates that sample.
-        if start.epoch == view.epoch && state.sample(target, before, view, observation, now) {
-            return observation;
+        let raced = start.epoch != view.epoch;
+        if !raced {
+            if state.sample(target, before, view, observation, current) {
+                return observation;
+            }
+        } else {
+            state = Activation::Seeking;
         }
-        if now >= deadline {
+        if current >= deadline {
+            // When a clean read already satisfied the exact postcondition (for
+            // example after a single slow WindowServer/AX read outlasted
+            // VERIFY_TIMEOUT, or activation landed inside the final stability
+            // window), allow one confirming read after the required stability
+            // interval instead of returning a contradictory timed-out refusal.
+            if let Activation::Confirming {
+                since,
+                focus_epoch,
+                corroborated,
+            } = state
+            {
+                if !confirm_grace_used {
+                    confirm_grace_used = true;
+                    let required = if corroborated {
+                        VERIFY_POLL
+                    } else {
+                        VERIFY_STABLE
+                    };
+                    let until = since + required;
+                    if current < until {
+                        let disturbed = wait_until(until, &mut |s| {
+                            (s.focus_epoch != focus_epoch
+                                || s.windows_epoch != view.windows_epoch
+                                || s.menu != view.menu)
+                                .then_some(())
+                        })
+                        .is_some();
+                        if disturbed {
+                            observation.timed_out = true;
+                            return observation;
+                        }
+                    }
+                    continue;
+                }
+            } else if raced
+                && !race_retry_used
+                && !confirm_grace_used
+                && observation.exact_postcondition(pid, window_id)
+            {
+                // A read that already matched the postcondition raced a
+                // structural event (such as the activation notice itself) past
+                // VERIFY_TIMEOUT; take at most one clean sample before failing.
+                race_retry_used = true;
+                continue;
+            }
             observation.timed_out = true;
             return observation;
         }
-        if start.epoch != view.epoch {
-            state = Activation::Seeking;
+        if raced {
             continue;
         }
-        desktop().until(deadline.min(now + VERIFY_POLL), |s| {
+        wait_until(deadline.min(current + VERIFY_POLL), &mut |s| {
             (s.epoch != view.epoch).then_some(())
         });
     }
@@ -469,12 +565,14 @@ fn exact_result(
         observation.exact_window_front_in_process_on_display(window_id);
     let exact_window_frontmost_ordinary = observation.exact_window_frontmost_ordinary(window_id);
     let unobstructed = observation.exact_window_unobstructed();
+    let timed_out = observation.timed_out;
+    let failing_predicates = observation.failing_predicates(pid, window_id);
     let status = match outcome {
         ExactOutcome::Activated => "activated",
         ExactOutcome::Partial => "partial",
         ExactOutcome::Failed => "failed",
     };
-    let structured = json!({
+    let mut structured = json!({
         "status": status,
         "code": if activated { "bring_to_front_exact_window_verified" } else { "bring_to_front_exact_window_unverified" },
         "pid": pid,
@@ -483,13 +581,16 @@ fn exact_result(
         "path": path,
         "request_accepted": request_accepted,
         "process_activated": process_activated,
+        "timed_out": timed_out,
         "exact_window_effect": {
             "verified": activated,
+            "process_activated": process_activated,
             "focused": exact_window_focused,
             "front_in_process_on_display": exact_window_front_on_display,
             "frontmost_ordinary": exact_window_frontmost_ordinary,
             "target_visible_ordinary": observation.target_visible_ordinary,
             "unobstructed": unobstructed,
+            "timed_out": timed_out,
         },
         "observed": {
             "frontmost_pid": frontmost_pid,
@@ -504,6 +605,9 @@ fn exact_result(
             })),
         }
     });
+    if !failing_predicates.is_empty() {
+        structured["failing_predicates"] = json!(failing_predicates);
+    }
     if activated {
         let mut text = format!("Brought exact window {window_id} for pid {pid} to the foreground.");
         if let Some(occluder) = observation.occluder {
@@ -520,7 +624,9 @@ fn exact_result(
              as the frontmost process's focused window and the front window of that process \
              on its display (request_accepted={request_accepted}, \
              process_activated={process_activated}, focused={exact_window_focused}, \
-             front_in_process_on_display={exact_window_front_on_display})."
+             front_in_process_on_display={exact_window_front_on_display}, \
+             timed_out={timed_out}, failing={}).",
+            failing_predicates.join(",")
         ))
         .with_structured(structured)
     }
@@ -556,7 +662,7 @@ impl super::backend::Native {
         };
 
         if let Some(window_id) = window_id {
-            let Some(window) = crate::windows::window_info_by_id(window_id) else {
+            let Some(window) = crate::windows::describe_window(window_id) else {
                 return ToolResult::error(format!(
                     "bring_to_front: window_id {window_id} is stale or unknown."
                 ))
@@ -819,8 +925,19 @@ mod tests {
         ]
     }
 
-    fn window(window_id: u32, pid: i32, z_index: usize, x: f64) -> WindowInfo {
-        WindowInfo {
+    fn window(window_id: u32, pid: i32, x: f64) -> WindowDescription {
+        window_sized(window_id, pid, 0, x, 800.0, 600.0)
+    }
+
+    fn window_sized(
+        window_id: u32,
+        pid: i32,
+        layer: i32,
+        x: f64,
+        width: f64,
+        height: f64,
+    ) -> WindowDescription {
+        WindowDescription {
             window_id,
             pid,
             app_name: "Target".into(),
@@ -828,15 +945,12 @@ mod tests {
             bounds: WindowBounds {
                 x,
                 y: 100.0,
-                width: 800.0,
-                height: 600.0,
+                width,
+                height,
             },
-            layer: 0,
-            z_index: Some(z_index),
+            layer,
             is_on_screen: true,
-            current_space_id: None,
-            on_current_space: Some(true),
-            space_ids: None,
+            alpha: 1.0,
         }
     }
 
@@ -1196,35 +1310,35 @@ mod tests {
 
     #[test]
     fn only_an_overlapping_window_above_the_target_occludes_it() {
-        let target = window(7, 42, 10, 100.0);
-        let covering = |z_index| window(400, 200, z_index, 300.0);
+        let target = window(7, 42, 100.0);
+        let covering = window(400, 200, 300.0);
         assert_eq!(
-            occluding_window(&[target.clone(), covering(20)], 7),
+            occluding_window(&[covering.clone(), target.clone()], 7),
             Some(Occluder {
                 pid: 200,
                 window_id: 400
             })
         );
         // Below the target.
-        assert_eq!(occluding_window(&[target.clone(), covering(5)], 7), None);
-        // Front, but on the other display.
         assert_eq!(
-            occluding_window(&[target.clone(), window(400, 200, 20, 2000.0)], 7),
+            occluding_window(&[target.clone(), covering.clone()], 7),
             None
         );
-        // The frontmost of several wins.
+        // Front, but on the other display.
         assert_eq!(
-            occluding_window(
-                &[target.clone(), covering(20), window(500, 300, 30, 500.0)],
-                7
-            ),
+            occluding_window(&[window(400, 200, 2000.0), target.clone()], 7),
+            None
+        );
+        // The frontmost of several wins (slice is front to back).
+        assert_eq!(
+            occluding_window(&[window(500, 300, 500.0), covering.clone(), target], 7),
             Some(Occluder {
                 pid: 300,
                 window_id: 500
             })
         );
         // A target that is not on screen has no occluder to report.
-        assert_eq!(occluding_window(&[covering(20)], 7), None);
+        assert_eq!(occluding_window(&[covering], 7), None);
     }
 
     #[test]
@@ -1242,20 +1356,29 @@ mod tests {
 
     #[test]
     fn an_appkit_sharing_indicator_is_not_a_sibling_but_can_still_obscure_the_target() {
+        // Front to back: indicator 8 (66x20) in front of target 7, foreign indicator 9 behind.
         let mut windows = vec![
-            window(7, 42, 10, 100.0),
-            window(8, 42, 30, 100.0),
-            window(9, 99, 5, 200.0),
+            window_sized(8, 42, 0, 100.0, 66.0, 20.0),
+            window(7, 42, 100.0),
+            window_sized(9, 99, 0, 200.0, 66.0, 20.0),
         ];
         assert_eq!(occluding_window(&windows, 7).unwrap().window_id, 8);
-        exclude_sharing_indicators(&mut windows, 42, 7, || [8, 9].into());
+        let mut calls = 0usize;
+        exclude_sharing_indicators(&mut windows, 42, 7, || {
+            calls += 1;
+            [8, 9].into()
+        });
+        assert_eq!(calls, 1);
         assert_eq!(
             front_window_of_process_on_target_display(&windows, &[], 42, 7),
             Some(7)
         );
         assert!(windows.iter().any(|window| window.window_id == 9));
-        windows.push(window(10, 42, 20, 100.0));
-        exclude_sharing_indicators(&mut windows, 42, 7, || [8].into());
+        // A full-size sibling in front of the target does not trigger the indicator lookup.
+        windows.insert(0, window(10, 42, 100.0));
+        exclude_sharing_indicators(&mut windows, 42, 7, || {
+            panic!("non-indicator sibling must skip sharing-indicator lookup")
+        });
         assert_eq!(
             front_window_of_process_on_target_display(&windows, &[], 42, 7),
             Some(10)
@@ -1263,8 +1386,44 @@ mod tests {
     }
 
     #[test]
+    fn exclude_sharing_indicators_gates_lookup_on_indicator_shaped_siblings() {
+        let target = window(7, 42, 100.0);
+        let skipped_cases = [
+            // No sibling at all, even if the target itself is indicator-sized.
+            vec![window_sized(7, 42, 0, 100.0, 66.0, 20.0)],
+            // Indicator-sized window owned by another pid.
+            vec![window_sized(9, 99, 0, 100.0, 66.0, 20.0), target.clone()],
+            // Indicator-sized sibling on a non-zero layer.
+            vec![window_sized(8, 42, 3, 100.0, 66.0, 20.0), target.clone()],
+            // Just outside the 32..=200 x 12..=40 indicator bounds.
+            vec![window_sized(8, 42, 0, 100.0, 31.0, 12.0), target.clone()],
+            vec![window_sized(8, 42, 0, 100.0, 201.0, 40.0), target.clone()],
+            vec![window_sized(8, 42, 0, 100.0, 32.0, 11.0), target.clone()],
+            vec![window_sized(8, 42, 0, 100.0, 200.0, 41.0), target.clone()],
+        ];
+        for mut windows in skipped_cases {
+            let before = windows.clone();
+            exclude_sharing_indicators(&mut windows, 42, 7, || {
+                panic!("lookup must not run without an indicator-shaped sibling of pid 42")
+            });
+            assert_eq!(windows, before);
+        }
+
+        for (width, height) in [(32.0, 12.0), (66.0, 20.0), (200.0, 40.0)] {
+            let mut windows = vec![window_sized(8, 42, 0, 100.0, width, height), target.clone()];
+            let mut called = false;
+            exclude_sharing_indicators(&mut windows, 42, 7, || {
+                called = true;
+                [8].into()
+            });
+            assert!(called, "expected lookup for {width}x{height} sibling");
+            assert_eq!(windows, vec![target.clone()]);
+        }
+    }
+
+    #[test]
     fn a_sibling_in_front_on_another_display_leaves_the_target_front_where_it_sits() {
-        let windows = vec![window(7, 42, 10, 100.0), window(8, 42, 30, 2000.0)];
+        let windows = vec![window(8, 42, 2000.0), window(7, 42, 100.0)];
         let displays = side_by_side_displays();
         assert_eq!(
             front_window_of_process_on_target_display(&windows, &displays, 42, 7),
@@ -1279,9 +1438,9 @@ mod tests {
     #[test]
     fn a_sibling_in_front_on_the_same_display_takes_the_front_position() {
         let windows = vec![
-            window(7, 42, 10, 100.0),
-            window(8, 42, 30, 500.0),
-            window(9, 99, 40, 200.0),
+            window(9, 99, 200.0),
+            window(8, 42, 500.0),
+            window(7, 42, 100.0),
         ];
         assert_eq!(
             front_window_of_process_on_target_display(&windows, &side_by_side_displays(), 42, 7),
@@ -1291,7 +1450,7 @@ mod tests {
 
     #[test]
     fn without_display_bounds_every_window_of_the_process_competes() {
-        let windows = vec![window(7, 42, 10, 100.0), window(8, 42, 30, 2000.0)];
+        let windows = vec![window(8, 42, 2000.0), window(7, 42, 100.0)];
         assert_eq!(
             front_window_of_process_on_target_display(&windows, &[], 42, 7),
             Some(8)
@@ -1447,6 +1606,320 @@ mod tests {
         let structured = result.structured_content.expect("structured result");
         assert_eq!(structured["status"], "activated");
         assert_eq!(structured["activated"], true);
+        assert_eq!(structured["timed_out"], false);
         assert_eq!(structured["exact_window_effect"]["verified"], true);
+        assert_eq!(structured["exact_window_effect"]["process_activated"], true);
+        assert_eq!(structured["exact_window_effect"]["timed_out"], false);
+        assert!(structured.get("failing_predicates").is_none());
+    }
+
+    #[test]
+    fn unverified_result_with_all_five_window_booleans_true_exposes_exact_failing_predicate() {
+        let exact = observation(Some(42), Some(true), Some(7), Some(7), true);
+
+        // Case 1: every live predicate matched, but verification timed out before stability confirmation.
+        let timed_out = exact_result(
+            42,
+            7,
+            "skylight_process_exact_cocoa_ax",
+            true,
+            ExactWindowObservation {
+                timed_out: true,
+                ..exact
+            },
+        );
+        assert_eq!(timed_out.is_error, Some(true));
+        let structured = timed_out.structured_content.expect("structured result");
+        assert_eq!(structured["code"], "bring_to_front_exact_window_unverified");
+        assert_eq!(structured["activated"], false);
+        assert_eq!(structured["timed_out"], true);
+        assert_eq!(structured["exact_window_effect"]["verified"], false);
+        assert_eq!(structured["exact_window_effect"]["process_activated"], true);
+        assert_eq!(structured["exact_window_effect"]["focused"], true);
+        assert_eq!(
+            structured["exact_window_effect"]["front_in_process_on_display"],
+            true
+        );
+        assert_eq!(
+            structured["exact_window_effect"]["frontmost_ordinary"],
+            true
+        );
+        assert_eq!(
+            structured["exact_window_effect"]["target_visible_ordinary"],
+            true
+        );
+        assert_eq!(structured["exact_window_effect"]["unobstructed"], true);
+        assert_eq!(structured["exact_window_effect"]["timed_out"], true);
+        assert_eq!(
+            structured["failing_predicates"],
+            json!(["stability_confirmed"])
+        );
+        let text = format!("{:?}", timed_out.content);
+        assert!(text.contains("timed_out=true"), "{text}");
+        assert!(text.contains("failing=stability_confirmed"), "{text}");
+
+        // Case 2: the window looks front/focused/unobstructed, but another process is frontmost.
+        let wrong_process = exact_result(
+            42,
+            7,
+            "skylight_process_exact_cocoa_ax",
+            true,
+            ExactWindowObservation {
+                front_process_matches_target: Some(false),
+                ..exact
+            },
+        );
+        assert_eq!(wrong_process.is_error, Some(true));
+        let structured = wrong_process.structured_content.expect("structured result");
+        assert_eq!(structured["exact_window_effect"]["verified"], false);
+        assert_eq!(
+            structured["exact_window_effect"]["process_activated"],
+            false
+        );
+        assert_eq!(structured["exact_window_effect"]["timed_out"], false);
+        assert_eq!(
+            structured["failing_predicates"],
+            json!(["process_activated"])
+        );
+    }
+
+    #[test]
+    fn slow_matching_read_past_deadline_still_completes_one_confirming_read() {
+        use std::cell::Cell;
+
+        let target = Window { pid: 42, id: 7 };
+        let clock = Cell::new(Instant::now());
+        let snap = DesktopSnapshot {
+            connected: true,
+            epoch: 5,
+            focus_epoch: 5,
+            focus: Some(target),
+            ..Default::default()
+        };
+        let exact = observation(Some(42), Some(true), Some(7), Some(7), true);
+        let reads = Cell::new(0usize);
+        let waits = Cell::new(0usize);
+
+        let result = wait_for_exact_window_with(
+            target,
+            DesktopSnapshot {
+                connected: true,
+                epoch: 4,
+                ..Default::default()
+            },
+            VERIFY_TIMEOUT,
+            || clock.get(),
+            || snap,
+            || {
+                reads.set(reads.get() + 1);
+                // Each native read takes longer than VERIFY_TIMEOUT (1.2 s > 0.9 s).
+                clock.set(clock.get() + Duration::from_millis(1_200));
+                exact
+            },
+            |until, _| {
+                waits.set(waits.get() + 1);
+                clock.set(clock.get().max(until));
+                None
+            },
+        );
+        assert!(!result.timed_out);
+        assert!(result.exact_postcondition(42, 7));
+        assert_eq!(reads.get(), 2);
+        assert_eq!(waits.get(), 1);
+    }
+
+    #[test]
+    fn late_activation_within_stability_window_confirms_via_grace_and_rejects_bounce() {
+        use std::cell::Cell;
+
+        let target = Window { pid: 42, id: 7 };
+        let t0 = Instant::now();
+        let snap = DesktopSnapshot {
+            connected: true,
+            epoch: 10,
+            focus_epoch: 10,
+            ..Default::default()
+        };
+        let exact = observation(Some(42), Some(true), Some(7), Some(7), true);
+        let other = observation(Some(99), Some(false), Some(8), Some(8), false);
+
+        // Activation arrives at 860 ms (uncorroborated, needs 100 ms -> 960 ms) and holds.
+        let clock = Cell::new(t0);
+        let ok = wait_for_exact_window_with(
+            target,
+            snap,
+            VERIFY_TIMEOUT,
+            || clock.get(),
+            || snap,
+            || {
+                clock.set(clock.get() + Duration::from_millis(10));
+                if clock.get().duration_since(t0) >= Duration::from_millis(860) {
+                    exact
+                } else {
+                    other
+                }
+            },
+            |until, _| {
+                clock.set(clock.get().max(until));
+                None
+            },
+        );
+        assert!(!ok.timed_out);
+        assert!(ok.exact_postcondition(42, 7));
+
+        // Same late activation, but focus bounces to another window before 960 ms: fails closed.
+        let clock = Cell::new(t0);
+        let bounced = wait_for_exact_window_with(
+            target,
+            snap,
+            VERIFY_TIMEOUT,
+            || clock.get(),
+            || snap,
+            || {
+                clock.set(clock.get() + Duration::from_millis(10));
+                let elapsed = clock.get().duration_since(t0);
+                if elapsed >= Duration::from_millis(860) && elapsed < Duration::from_millis(940) {
+                    exact
+                } else {
+                    other
+                }
+            },
+            |until, _| {
+                clock.set(clock.get().max(until));
+                None
+            },
+        );
+        assert!(bounced.timed_out);
+        assert!(!bounced.exact_postcondition(42, 7));
+
+        // Focus epoch changes during the stability grace wait: aborts and fails closed.
+        let clock = Cell::new(t0);
+        let reads = Cell::new(0usize);
+        let disturbed = wait_for_exact_window_with(
+            target,
+            snap,
+            VERIFY_TIMEOUT,
+            || clock.get(),
+            || snap,
+            || {
+                reads.set(reads.get() + 1);
+                clock.set(clock.get() + Duration::from_millis(1_000));
+                exact
+            },
+            |until, pred| {
+                clock.set(clock.get().max(until));
+                pred(DesktopSnapshot {
+                    epoch: 11,
+                    focus_epoch: 11,
+                    ..snap
+                })
+            },
+        );
+        assert!(disturbed.timed_out);
+        assert!(!disturbed.exact_postcondition(42, 7));
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[test]
+    fn raced_slow_matching_read_retries_once_while_non_matching_stops_at_deadline() {
+        use std::cell::Cell;
+
+        let target = Window { pid: 42, id: 7 };
+        let exact = observation(Some(42), Some(true), Some(7), Some(7), true);
+        let other = observation(Some(99), Some(false), Some(8), Some(8), true);
+
+        // Read 1 matches but races epoch 1 -> 2 past deadline; read 2 is clean; read 3 confirms.
+        let clock = Cell::new(Instant::now());
+        let epoch = Cell::new(1u64);
+        let reads = Cell::new(0usize);
+        let recovered = wait_for_exact_window_with(
+            target,
+            DesktopSnapshot {
+                connected: true,
+                epoch: 1,
+                ..Default::default()
+            },
+            VERIFY_TIMEOUT,
+            || clock.get(),
+            || DesktopSnapshot {
+                connected: true,
+                epoch: epoch.get(),
+                focus_epoch: epoch.get(),
+                ..Default::default()
+            },
+            || {
+                let n = reads.get() + 1;
+                reads.set(n);
+                if n == 1 {
+                    epoch.set(2);
+                }
+                clock.set(clock.get() + Duration::from_millis(1_000));
+                exact
+            },
+            |until, _| {
+                clock.set(clock.get().max(until));
+                None
+            },
+        );
+        assert!(!recovered.timed_out);
+        assert!(recovered.exact_postcondition(42, 7));
+        assert_eq!(reads.get(), 3);
+
+        // Continuous epoch churn past deadline stops after the single retry and fails closed.
+        let clock = Cell::new(Instant::now());
+        let epoch = Cell::new(1u64);
+        let reads = Cell::new(0usize);
+        let churn = wait_for_exact_window_with(
+            target,
+            DesktopSnapshot {
+                connected: true,
+                epoch: 1,
+                ..Default::default()
+            },
+            VERIFY_TIMEOUT,
+            || clock.get(),
+            || DesktopSnapshot {
+                connected: true,
+                epoch: epoch.get(),
+                focus_epoch: epoch.get(),
+                ..Default::default()
+            },
+            || {
+                reads.set(reads.get() + 1);
+                epoch.set(epoch.get() + 1);
+                clock.set(clock.get() + Duration::from_millis(1_000));
+                exact
+            },
+            |until, _| {
+                clock.set(clock.get().max(until));
+                None
+            },
+        );
+        assert!(churn.timed_out);
+        assert!(!churn.exact_postcondition(42, 7));
+        assert_eq!(reads.get(), 2);
+
+        // A slow non-matching read (wrong frontmost app) never gets extra reads past deadline.
+        let clock = Cell::new(Instant::now());
+        let reads = Cell::new(0usize);
+        let wrong = wait_for_exact_window_with(
+            target,
+            DesktopSnapshot::default(),
+            VERIFY_TIMEOUT,
+            || clock.get(),
+            DesktopSnapshot::default,
+            || {
+                reads.set(reads.get() + 1);
+                clock.set(clock.get() + Duration::from_millis(1_000));
+                other
+            },
+            |until, _| {
+                clock.set(clock.get().max(until));
+                None
+            },
+        );
+        assert!(wrong.timed_out);
+        assert!(!wrong.exact_postcondition(42, 7));
+        assert_eq!(reads.get(), 1);
     }
 }

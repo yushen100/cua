@@ -27,15 +27,31 @@ pub struct WindowPxFrame {
 }
 
 impl WindowPxFrame {
-    /// Window-local capture pixels → `(screen_x, screen_y, local_pt_x,
-    /// local_pt_y)`. Routed clicks post the screen pair as the event location
-    /// and stamp the local pair as its window location, as a real click carries
-    /// them.
-    pub fn to_screen(&self, cx: f64, cy: f64) -> (f64, f64, f64, f64) {
-        let lx = cx / self.scale;
-        let ly = cy / self.scale;
-        (self.bounds.x + lx, self.bounds.y + ly, lx, ly)
+    /// The screen point and the window-local point of a window-local capture
+    /// pixel. Routed clicks post the first as the event location and stamp the
+    /// second as its window location, as a real click carries them.
+    pub fn to_screen(&self, cx: f64, cy: f64) -> ((f64, f64), (f64, f64)) {
+        let (lx, ly) = (cx / self.scale, cy / self.scale);
+        ((self.bounds.x + lx, self.bounds.y + ly), (lx, ly))
     }
+}
+
+/// Refuse a window-local point outside the window at `bounds`.
+pub fn refuse_outside(
+    tool: &str,
+    wid: u32,
+    (lx, ly): (f64, f64),
+    bounds: &WindowBounds,
+) -> Result<(), ToolResult> {
+    if lx >= 0.0 && ly >= 0.0 && lx <= bounds.width && ly <= bounds.height {
+        return Ok(());
+    }
+    Err(ToolResult::error(format!(
+        "{tool}: window-local point ({lx:.1}, {ly:.1}) pt lies outside window {wid}'s \
+         {:.0}×{:.0} pt frame; background delivery refused. Re-read coordinates from a fresh \
+         get_window_state screenshot.",
+        bounds.width, bounds.height
+    )))
 }
 
 /// Why a window-local pixel action cannot be translated.
@@ -124,12 +140,18 @@ fn resolve(pid: Option<i32>, window_id: u32) -> Result<WindowPxFrame, PxFrameErr
     // dimensions used to dominate this branch.
     let native_size = match cached {
         Some(size) => size,
-        None => crate::capture::screenshot_window_image(window_id)
-            .and_then(|raw| raw.dimensions())
-            .map_err(|e| PxFrameError::CaptureUnavailable {
-                window_id,
-                reason: e.to_string(),
-            })?,
+        None => {
+            let off_space = crate::windows::on_current_space_for_description(&info) == Some(false);
+            let deadline =
+                std::time::Instant::now() + crate::capture::DEFAULT_WINDOW_CAPTURE_TIMEOUT;
+            crate::capture::screenshot_window_image_within(window_id, deadline, off_space)
+                .result
+                .and_then(|raw| raw.dimensions())
+                .map_err(|e| PxFrameError::CaptureUnavailable {
+                    window_id,
+                    reason: e.to_string(),
+                })?
+        }
     };
     let bounds = info.bounds;
     let scale = validate_capture_frame(window_id, &bounds, native_size.0, native_size.1)?;
@@ -250,18 +272,11 @@ mod tests {
     }
 
     #[test]
-    fn resolves_1x_window_local_to_screen() {
-        let (sx, sy, lx, ly) = frame(1.0).to_screen(30.0, 40.0);
-        assert_eq!((sx, sy), (130.0, 620.0));
-        assert_eq!((lx, ly), (30.0, 40.0));
-    }
-
-    #[test]
-    fn resolves_2x_retina_scale() {
+    fn resolves_window_local_pixels_to_screen_at_each_scale() {
+        let expected = ((130.0, 620.0), (30.0, 40.0));
+        assert_eq!(frame(1.0).to_screen(30.0, 40.0), expected);
         // A point 60 capture px in is 30 pt in.
-        let (sx, sy, lx, ly) = frame(2.0).to_screen(60.0, 80.0);
-        assert_eq!((sx, sy), (130.0, 620.0));
-        assert_eq!((lx, ly), (30.0, 40.0));
+        assert_eq!(frame(2.0).to_screen(60.0, 80.0), expected);
     }
 
     #[test]

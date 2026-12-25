@@ -24,12 +24,17 @@
 //! event's window through the NSEvent's window number, which only the NSEvent
 //! constructor fills in.
 //!
+//! GDK often repaints only when the next event wakes its run loop, so the
+//! effect of a click can be missing from a screenshot taken right after it
+//! (#8034). The click ends with a trailing mouse move to the same point,
+//! which changes nothing in the app and flushes that repaint.
+//!
 //! [`ActivationLease`] holds the activated state for one app across the
 //! actions of a burst and posts the deactivation when the burst goes quiet,
 //! so the app is never left believing it is active.
 
 use cua_driver_core::desktop_state::{desktop, Dispatch};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// `NSEventTypeAppKitDefined`.
@@ -102,23 +107,17 @@ struct Table {
     generation: u64,
 }
 
+static TABLE: Mutex<Table> = Mutex::new(Table {
+    pid: None,
+    window_id: 0,
+    phase: Phase::Idle,
+    holders: 0,
+    generation: 0,
+});
 static CHANGED: Condvar = Condvar::new();
 
-fn table() -> &'static Mutex<Table> {
-    static TABLE: OnceLock<Mutex<Table>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        Mutex::new(Table {
-            pid: None,
-            window_id: 0,
-            phase: Phase::Idle,
-            holders: 0,
-            generation: 0,
-        })
-    })
-}
-
 fn lock() -> std::sync::MutexGuard<'static, Table> {
-    table().lock().unwrap_or_else(|e| e.into_inner())
+    TABLE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// How long an acquirer waits for another pid's actions or another
@@ -284,16 +283,8 @@ fn post_appkit_event(pid: i32, window_id: u32, subtype: i16) {
 fn post_appkit_event(_pid: i32, _window_id: u32, _subtype: i16) {}
 
 fn ax_frontmost(pid: i32) -> Option<bool> {
-    use crate::ax::bindings::{copy_bool_attr, AXUIElementCreateApplication};
-    unsafe {
-        let app = AXUIElementCreateApplication(pid);
-        if app.is_null() {
-            return None;
-        }
-        let value = copy_bool_attr(app, "AXFrontmost");
-        core_foundation::base::CFRelease(app as core_foundation::base::CFTypeRef);
-        value
-    }
+    let app = crate::ax::bindings::Ax::app(pid)?;
+    unsafe { crate::ax::bindings::copy_bool_attr(*app, "AXFrontmost") }
 }
 
 /// Mouse event kinds the GDK route builds.
@@ -328,7 +319,9 @@ struct PlannedMouseEvent {
     pressure: f32,
 }
 
-/// The click as events: a move to the point, then `count` down/up pairs.
+/// The click as events: a move to the point, `count` down/up pairs, then a
+/// trailing move to the same point that wakes GDK's run loop so it repaints
+/// the click's effect before the next screenshot.
 /// `local` is the top-left window-local point and `window_height` the window
 /// frame's height, both in points.
 fn click_plan(local: (f64, f64), window_height: f64, count: usize) -> Vec<PlannedMouseEvent> {
@@ -356,10 +349,18 @@ fn click_plan(local: (f64, f64), window_height: f64, count: usize) -> Vec<Planne
             pressure: 0.0,
         });
     }
+    plan.push(PlannedMouseEvent {
+        kind: MouseKind::Moved,
+        window_point,
+        local,
+        click_count: 0,
+        pressure: 0.0,
+    });
     plan
 }
 
-/// Gap after each posted event; GDK coalesces closer events.
+/// Gap after each posted event; GDK coalesces closer events. The gap before
+/// the trailing move also lets GDK queue the repaint the move then flushes.
 const EVENT_GAP: Duration = Duration::from_millis(60);
 
 /// Click `count` times at window-local `local` (top-left origin, points) of
@@ -478,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn a_click_is_a_move_then_counted_down_up_pairs_in_appkit_window_coordinates() {
+    fn a_click_is_counted_down_up_pairs_between_moves_in_appkit_window_coordinates() {
         let plan = click_plan((90.0, 166.0), 800.0, 2);
         let kinds: Vec<_> = plan.iter().map(|e| (e.kind, e.click_count)).collect();
         assert_eq!(
@@ -489,6 +490,7 @@ mod tests {
                 (MouseKind::LeftUp, 1),
                 (MouseKind::LeftDown, 2),
                 (MouseKind::LeftUp, 2),
+                (MouseKind::Moved, 0),
             ]
         );
         assert!(plan
@@ -500,6 +502,22 @@ mod tests {
 
     #[test]
     fn a_zero_count_still_clicks_once() {
-        assert_eq!(click_plan((1.0, 1.0), 10.0, 0).len(), 3);
+        assert_eq!(click_plan((1.0, 1.0), 10.0, 0).len(), 4);
+    }
+
+    #[test]
+    fn a_click_ends_with_a_trailing_move_that_flushes_the_gdk_repaint() {
+        // GDK repaints a background click's effect only when the next event
+        // wakes its run loop (#8034): the last event must be a move to the
+        // clicked point, after the final button-up, with no button held.
+        let plan = click_plan((12.0, 30.0), 200.0, 1);
+        let last = plan.last().unwrap();
+        assert_eq!(last.kind, MouseKind::Moved);
+        assert_eq!(plan[plan.len() - 2].kind, MouseKind::LeftUp);
+        assert_eq!(
+            (last.local, last.window_point),
+            ((12.0, 30.0), (12.0, 170.0))
+        );
+        assert_eq!((last.click_count, last.pressure), (0, 0.0));
     }
 }

@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.45.6](https://github.com/trycua/cua/compare/cua-spaces-v0.45.5...cua-spaces-v0.45.6) (2026-12-25)
+
+
+### Bug Fixes
+
+* **bench:** report peak running count for density runs ([#9922](https://github.com/trycua/cua/issues/9922)) ([c847bdd](https://github.com/trycua/cua/commit/c847bdd0378e9f7032e23066b8b2afb3db34df04))
+
+## [0.45.5](https://github.com/trycua/cua/compare/cua-spaces-v0.45.4...cua-spaces-v0.45.5) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-daemon-core:** cut a long error to fit in a status ([#9203](https://github.com/trycua/cua/issues/9203)) ([41f2453](https://github.com/trycua/cua/commit/41f2453a5d93a39080f6f35cf0d21223403d64a7))
+
+## [0.45.4](https://github.com/trycua/cua/compare/cua-spaces-v0.45.3...cua-spaces-v0.45.4) (2026-12-25)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.35.1 in Cua Spaces ([#10347](https://github.com/trycua/cua/issues/10347)) ([3156548](https://github.com/trycua/cua/commit/3156548cee86e9ad18c24a9cb7489913c1d2e822))
+
+## [0.45.3](https://github.com/trycua/cua/compare/cua-spaces-v0.45.2...cua-spaces-v0.45.3) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-vmm:** correct Windows host wording in runtime diagnostics ([#10243](https://github.com/trycua/cua/issues/10243)) ([0ec86d2](https://github.com/trycua/cua/commit/0ec86d245877a4c4b9a640d39db73b7d2bbcf18b))
+
+## [0.45.2](https://github.com/trycua/cua/compare/cua-spaces-v0.45.1...cua-spaces-v0.45.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.86.0 in Cua Spaces ([#10253](https://github.com/trycua/cua/issues/10253)) ([333aa60](https://github.com/trycua/cua/commit/333aa606dcb1590bdc4acc989d3995ef40108465))
+
+## [0.45.1](https://github.com/trycua/cua/compare/cua-spaces-v0.45.0...cua-spaces-v0.45.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.35.0 in Cua Spaces ([#10323](https://github.com/trycua/cua/issues/10323)) ([9448a04](https://github.com/trycua/cua/commit/9448a04ec525338855d6a042f924f9a64f12978e))
+
 ## [0.45.0](https://github.com/trycua/cua/compare/cua-spaces-v0.44.14...cua-spaces-v0.45.0) (2026-12-23)
 
 

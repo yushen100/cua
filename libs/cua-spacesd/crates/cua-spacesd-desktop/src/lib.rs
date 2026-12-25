@@ -786,8 +786,8 @@ pub struct CuaDisplayProvider(#[allow(dead_code)] Arc<CuaProviderInner>);
 
 const DISPLAY_KEY_PREFIX: &str = "display:";
 
-/// Whether the desktop is a Hyprland (Wayland) session, which the X11
-/// backends cannot see into (see [`linux_wayland`]).
+/// Whether the desktop is a supported Wayland session (Hyprland or niri),
+/// which the X11 backends cannot see into (see [`linux_wayland`]).
 #[cfg(target_os = "linux")]
 pub(crate) fn wayland_session() -> bool {
     linux_wayland::active()
@@ -2769,6 +2769,7 @@ mod own_window_tests {
             current_space_id: None,
             on_current_space: None,
             space_ids: None,
+            kind: Default::default(),
         }
     }
 

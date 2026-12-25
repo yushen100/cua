@@ -21,7 +21,6 @@ use crate::{
     dispatch_identity::{DispatchIdentity, RuntimeScope},
     protocol::{Content, ToolResult},
     recording::{now_ms, RecordingSession},
-    recording_tools::{GetRecordingStateTool, StartRecordingTool, StopRecordingTool},
 };
 
 /// Weak reference used by composite tools to dispatch through their owning registry.
@@ -276,7 +275,7 @@ impl DesktopLane {
         };
         let lease = self.hold(guard);
         if std::ptr::eq(self, desktop_lane()) {
-            crate::desktop_state::desktop().supersede();
+            crate::desktop_state::acquired();
         }
         Ok(DesktopCall(Some(lease)))
     }
@@ -1127,6 +1126,16 @@ impl std::fmt::Display for ProtectedResourceScopeError {
 pub trait Tool: Send + Sync {
     fn def(&self) -> &ToolDef;
 
+    /// A sentence `tools/list` puts in front of this tool's description while
+    /// the tool cannot currently succeed (for example, an optional extension
+    /// is not installed). The tool stays listed and callable: a state change
+    /// takes effect on the next list without a restart, so the note only
+    /// saves an agent from spending turns on calls that cannot work. The
+    /// default is no note.
+    async fn list_description_note(&self) -> Option<String> {
+        None
+    }
+
     /// Implementation-attested routing that cannot touch the primary input
     /// lane. The adapter must serialize its own lifecycle and fail closed if
     /// that independent route is unavailable; it must never fall back to
@@ -1292,11 +1301,9 @@ pub struct ToolRegistry {
     order: Vec<String>,
     /// Shared recording session — auto-records each non-read-only tool call.
     pub recording: Arc<RecordingSession>,
-    registry_slot: RegistrySlot,
-    session_end_hooks: Vec<crate::session::SessionEndHookRegistration>,
-    session_revive_hooks: Vec<crate::session::SessionReviveHookRegistration>,
-    cursor_outcome_readers: Vec<crate::session::CursorOutcomeReaderRegistration>,
-    _recording_state_readers: Vec<crate::session::RecordingStateReaderRegistration>,
+    pub(crate) registry_slot: RegistrySlot,
+    /// Session callbacks this runtime registered with the process.
+    hooks: Vec<crate::session::HookRegistration>,
     runtime_cleanups: Vec<RuntimeCleanup>,
     capture_service: Arc<crate::capture_runtime::CaptureService>,
     /// Fast-path read-time state, owned by this runtime and cleared per
@@ -1377,6 +1384,34 @@ pub type WindowIdentityResolver = Arc<dyn Fn(i64, u64) -> Option<i64> + Send + S
 pub type RunningPidsResolver =
     Arc<dyn Fn() -> Option<std::collections::BTreeSet<i64>> + Send + Sync + 'static>;
 
+/// A tool that only needs its definition and a function.
+pub fn handler<Fut>(
+    def: ToolDef,
+    run: impl Fn(Value) -> Fut + Send + Sync + 'static,
+) -> Box<dyn Tool>
+where
+    Fut: std::future::Future<Output = ToolResult> + Send,
+{
+    struct Handler<F>(ToolDef, F);
+
+    #[async_trait]
+    impl<F, Fut> Tool for Handler<F>
+    where
+        F: Fn(Value) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = ToolResult> + Send,
+    {
+        fn def(&self) -> &ToolDef {
+            &self.0
+        }
+
+        async fn invoke(&self, args: Value) -> ToolResult {
+            (self.1)(args).await
+        }
+    }
+
+    Box::new(Handler(def, run))
+}
+
 impl ToolRegistry {
     pub fn new() -> Self {
         Self::new_with_protected_consent_provider(None)
@@ -1455,10 +1490,7 @@ impl ToolRegistry {
             order: Vec::new(),
             recording,
             registry_slot: Arc::new(std::sync::Mutex::new(std::sync::Weak::new())),
-            session_end_hooks: vec![session_end_hook],
-            session_revive_hooks: Vec::new(),
-            cursor_outcome_readers: Vec::new(),
-            _recording_state_readers: vec![recording_state_reader],
+            hooks: vec![session_end_hook, recording_state_reader],
             runtime_cleanups: Vec::new(),
             capture_service,
             guard_store,
@@ -1642,32 +1674,15 @@ impl ToolRegistry {
         crate::authorization::status_json_with_provider(self.approval_broker.provider_id())
     }
 
-    /// Register a shared handler without defining a tool type on each platform.
+    /// Register [`handler`].
     pub fn register_handler<Fut>(
         &mut self,
         def: ToolDef,
-        handler: impl Fn(Value) -> Fut + Send + Sync + 'static,
+        run: impl Fn(Value) -> Fut + Send + Sync + 'static,
     ) where
         Fut: std::future::Future<Output = ToolResult> + Send,
     {
-        struct Handler<F>(ToolDef, F);
-
-        #[async_trait]
-        impl<F, Fut> Tool for Handler<F>
-        where
-            F: Fn(Value) -> Fut + Send + Sync,
-            Fut: std::future::Future<Output = ToolResult> + Send,
-        {
-            fn def(&self) -> &ToolDef {
-                &self.0
-            }
-
-            async fn invoke(&self, args: Value) -> ToolResult {
-                (self.1)(args).await
-            }
-        }
-
-        self.register(Box::new(Handler(def, handler)));
+        self.register(handler(def, run));
     }
 
     pub fn register(&mut self, tool: Box<dyn Tool>) {
@@ -1680,25 +1695,9 @@ impl ToolRegistry {
         self.tools.contains_key(name)
     }
 
-    pub fn retain_session_end_hook(
-        &mut self,
-        registration: crate::session::SessionEndHookRegistration,
-    ) {
-        self.session_end_hooks.push(registration);
-    }
-
-    pub fn retain_session_revive_hook(
-        &mut self,
-        registration: crate::session::SessionReviveHookRegistration,
-    ) {
-        self.session_revive_hooks.push(registration);
-    }
-
-    pub fn retain_cursor_outcome_reader(
-        &mut self,
-        registration: crate::session::CursorOutcomeReaderRegistration,
-    ) {
-        self.cursor_outcome_readers.push(registration);
+    /// Keep a session callback registered for as long as this runtime lives.
+    pub fn retain_hook(&mut self, registration: crate::session::HookRegistration) {
+        self.hooks.push(registration);
     }
 
     pub fn retain_runtime_cleanup(&mut self, cleanup: impl FnOnce() + Send + Sync + 'static) {
@@ -1709,22 +1708,15 @@ impl ToolRegistry {
     /// Register the platform-independent recording tools.
     /// Call this after all platform tools have been registered.
     pub fn register_recording_tools(&mut self) {
-        let session = self.recording.clone();
-        self.register(Box::new(StartRecordingTool::new(session.clone())));
-        self.register(Box::new(StopRecordingTool::new(session.clone())));
-        self.register(Box::new(GetRecordingStateTool::new(session)));
+        crate::recording_tools::register(self, self.recording.clone());
     }
 
     /// Register the platform-independent session lifecycle tools.
     pub fn register_session_tools(&mut self) {
-        use crate::session_tools::{
-            EndSessionTool, GetSessionTool, ListSessionsTool, StartSessionTool,
-        };
-        self.register(Box::new(StartSessionTool));
-        self.register(Box::new(GetSessionTool));
-        self.register(Box::new(ListSessionsTool));
-        self.register(Box::new(EndSessionTool));
-        self.register(Box::new(crate::guide::GetGuideTool));
+        crate::session_tools::register(self);
+        self.register_handler(crate::guide::def(), |args| {
+            std::future::ready(crate::guide::get_guide(args))
+        });
         self.register_batch_tools();
     }
 
@@ -1733,9 +1725,7 @@ impl ToolRegistry {
     /// registers sessions gets it; [`Self::init_self_weak`] supplies the
     /// registry handle.
     fn register_batch_tools(&mut self) {
-        self.register(Box::new(crate::batch_tools::RunStepsTool::new(
-            self.registry_slot.clone(),
-        )));
+        crate::batch_tools::register(self);
         // On by default; the operator can turn it off (see script_tool).
         #[cfg(feature = "script")]
         match crate::script_tool::disabled_by() {
@@ -1750,9 +1740,7 @@ impl ToolRegistry {
     /// `run_steps`, re-enters this registry for every driver call.
     #[cfg(feature = "script")]
     pub fn register_script_tool(&mut self) {
-        self.register(Box::new(crate::script_tool::RunScriptTool::new(
-            self.registry_slot.clone(),
-        )));
+        crate::script_tool::register(self);
     }
 
     pub fn register_perception_tool(
@@ -1761,14 +1749,16 @@ impl ToolRegistry {
     ) {
         let captures = self.capture_service();
         let resolve_binding = Arc::new(move |args: &Value| {
-            captures.binding_from_args(args).map_err(|error| {
-                crate::perception_client::error(
-                    cua_driver_contract::VisualParseErrorCode::CaptureGenerationMismatch,
-                    "capture session binding is unavailable",
-                    false,
-                    Some(error.to_string()),
-                )
-            })
+            captures
+                .session_binding(args["_session_id"].as_str())
+                .map_err(|error| {
+                    crate::perception_client::error(
+                        cua_driver_contract::VisualParseErrorCode::CaptureGenerationMismatch,
+                        "capture session binding is unavailable",
+                        false,
+                        Some(error.to_string()),
+                    )
+                })
         });
         self.register_perception_tool_with_binding_resolver(client, resolve_binding);
     }
@@ -1817,12 +1807,39 @@ impl ToolRegistry {
 
     pub fn tools_list(&self) -> Value {
         let list: Vec<Value> = self
-            .order
-            .iter()
-            .filter(|name| crate::policy::is_tool_listable(name))
-            .filter_map(|name| self.tools.get(name))
+            .listable_tools()
             .map(|tool| tool.def().to_list_entry())
             .collect();
+        Self::tools_list_envelope(list)
+    }
+
+    /// The list a connected client receives: `tools_list` plus each tool's
+    /// current-state note (see [`Tool::list_description_note`]). Inspection
+    /// and generated documentation use `tools_list`, so what they publish does
+    /// not depend on what happens to be installed on the machine that built
+    /// them.
+    pub async fn tools_list_live(&self) -> Value {
+        let mut list = Vec::with_capacity(self.order.len());
+        for tool in self.listable_tools() {
+            let mut entry = tool.def().to_list_entry();
+            if let Some(note) = tool.list_description_note().await {
+                if let Some(description) = entry["description"].as_str() {
+                    entry["description"] = Value::String(format!("{note} {description}"));
+                }
+            }
+            list.push(entry);
+        }
+        Self::tools_list_envelope(list)
+    }
+
+    fn listable_tools(&self) -> impl Iterator<Item = &dyn Tool> {
+        self.order
+            .iter()
+            .filter(|name| crate::policy::is_tool_listable(name))
+            .filter_map(|name| self.tools.get(name).map(Box::as_ref))
+    }
+
+    fn tools_list_envelope(list: Vec<Value>) -> Value {
         // `capability_version` is the contract version for the
         // capability tokens claimed by each tool entry. Bumped on
         // BREAKING vocabulary changes only; additive changes (new
@@ -2680,7 +2697,7 @@ impl ToolRegistry {
             if is_physical_desktop_action(name) {
                 dispatch.start_action(target);
             } else if name == "get_window_state" {
-                crate::desktop_state::desktop().observe_target(target);
+                dispatch.start_view(target);
             }
             dispatch
                 .for_target(target)
@@ -3926,7 +3943,7 @@ mod runtime_isolation_tests {
                 return result.with_action_record(
                     crate::action_record::ActionExecutionRecord::cursor_move(
                         crate::action_record::ActionTransport::MacosCgEventHid,
-                        &args,
+                        &crate::call::Call::parse(&args),
                     ),
                 );
             }
@@ -4780,8 +4797,7 @@ resources:
                 open_world: false,
             },
         }));
-        registry.register(Box::new(crate::session_tools::StartSessionTool));
-        registry.register(Box::new(crate::session_tools::EndSessionTool));
+        crate::session_tools::register(&mut registry);
         let context = standard_context();
         let prefix = format!("__cua_runtime_{}:", context.runtime_scope_key());
         let call = |args: serde_json::Value| {
@@ -4880,8 +4896,7 @@ resources:
     #[tokio::test]
     async fn start_session_cannot_revive_an_episode_its_authorization_phase_denies() {
         let mut registry = super::ToolRegistry::new_with_protected_consent_provider(None);
-        registry.register(Box::new(crate::session_tools::StartSessionTool));
-        registry.register(Box::new(crate::session_tools::EndSessionTool));
+        crate::session_tools::register(&mut registry);
         for (phase, code) in [
             ("idle_expired", "permission_denied"),
             ("expired", "permission_denied"),
@@ -6168,8 +6183,7 @@ resources:
         let hits = Arc::new(AtomicUsize::new(0));
         let mut registry = attested_registry("kill_app", None, hits.clone(), false);
         let tools = Arc::get_mut(&mut registry).unwrap();
-        tools.register(Box::new(crate::session_tools::StartSessionTool));
-        tools.register(Box::new(crate::session_tools::EndSessionTool));
+        crate::session_tools::register(tools);
         let context = standard_context();
         let prefix = format!("__cua_runtime_{}:", context.runtime_scope_key());
         let call = |name: &'static str, session: &'static str| {
@@ -6284,8 +6298,7 @@ resources:
         let hits = Arc::new(AtomicUsize::new(0));
         let mut registry = attested_registry("kill_app", None, hits.clone(), false);
         let tools = Arc::get_mut(&mut registry).unwrap();
-        tools.register(Box::new(crate::session_tools::StartSessionTool));
-        tools.register(Box::new(crate::session_tools::EndSessionTool));
+        crate::session_tools::register(tools);
         let context = standard_context();
         let prefix = format!("__cua_runtime_{}:", context.runtime_scope_key());
         let run = context.runtime_session_key("revived");

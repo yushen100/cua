@@ -256,7 +256,8 @@ impl Operation {
                     z_index; null means stacking is unavailable, so do not infer it from array order.",
             },
             Activate => match platform {
-                Linux => "Persistently activate a window so subsequent input lands on it. This deliberately breaks the \
+                Linux => "Persistently activate a window. Activation does not bind subsequent input to that window: \
+                    focus may change before an independent input call. This deliberately breaks the \
                     no-foreground contract and is not part of the normal input ladder. For an ordinary \
                     `background_unavailable` response, retry only the refused action with \
                     `delivery_mode:\"foreground\"`; the input tool performs its own activate, act, and restore \
@@ -508,8 +509,8 @@ impl Operation {
                 "key": {"type": "string", "description": (match platform {
                     Linux => "Key name: enter/return, tab, escape, space, backspace, delete, insert, home, end, \
                         pageup, pagedown, up, down, left, right, f1-f12, or any single ASCII character.",
-                    Windows => "Key name (return, tab, escape, up, down, left, right, space, delete, home, end, \
-                        pageup, pagedown, f1-f12, letter, digit).",
+                    Windows => "Key name (return/enter, tab, escape, backspace, up, down, left, right, space, \
+                        delete, insert, home, end, pageup, pagedown, capslock, numlock, f1-f12, letter, digit).",
                     Macos => "Key name.",
                 })},
                 "modifiers": (match platform {
@@ -997,6 +998,7 @@ impl Operation {
                         pixel coordinates are unchanged."});
                     properties["screenshot_quality"] = json!({"type": "integer", "minimum": 1, "maximum": 95,
                         "description": "JPEG quality, 1-95, with screenshot_format:\"jpeg\" only. Default 85."});
+                    properties["capture_timeout_ms"] = schema::capture_timeout_ms_schema();
                 }
                 if matches!(self, Launch) {
                     properties["webkit_inspector_port"] = json!({"type": "integer",
@@ -1087,4 +1089,56 @@ fn windows_scroll_describes_the_element_token_uia_route() {
     assert!(def.description.contains("through UIA ScrollPattern"));
     assert!(!def.description.contains("no-op"));
     assert!(def.input_schema["properties"]["element_token"].is_object());
+}
+
+// Windows press_key carries its key vocabulary only on the `key` parameter, so
+// every canonical non-modifier name accepted by key_name_to_vk must stay listed
+// inline instead of pointing at a removed tool-description section.
+#[test]
+fn windows_press_key_lists_canonical_key_vocabulary() {
+    let def = PressKey.definition(Windows);
+    let key_desc = def.input_schema["properties"]["key"]["description"]
+        .as_str()
+        .expect("Windows press_key key description");
+    let tokens: Vec<&str> = key_desc
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|token| !token.is_empty())
+        .collect();
+    for key in [
+        "return",
+        "enter",
+        "tab",
+        "escape",
+        "backspace",
+        "up",
+        "down",
+        "left",
+        "right",
+        "space",
+        "delete",
+        "insert",
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+        "capslock",
+        "numlock",
+        "f1-f12",
+        "letter",
+        "digit",
+    ] {
+        assert!(
+            tokens.contains(&key),
+            "Windows press_key key description omits {key:?}: {key_desc}"
+        );
+    }
+    assert!(!key_desc.contains("see the Key vocabulary"));
+}
+
+#[test]
+fn linux_bring_to_front_warns_activation_does_not_bind_later_input() {
+    let def = Activate.definition(Linux);
+    assert_eq!(def.name, "bring_to_front");
+    assert!(def.description.contains("does not bind subsequent input"));
+    assert!(!def.description.contains("so subsequent input lands on it"));
 }
