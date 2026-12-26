@@ -466,6 +466,10 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
                     }
                 }
             } else {
+                if resolved.pid.is_some() && !has_windows {
+                    text.push(' ');
+                    text.push_str(cua_driver_core::os_backend::LAUNCH_WITHOUT_WINDOW);
+                }
                 ToolResult::text(text).with_structured(structured)
             };
             let wait = launch_focus_wait(true, outcome.is_error == Some(true), has_windows);
@@ -494,7 +498,8 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
     let Some(focus_wait) = focus_wait else {
         return outcome;
     };
-    let until = (!focus_wait.is_zero()).then(|| crate::interaction::operation_deadline(focus_wait));
+    let until = (!focus_wait.is_zero())
+        .then(|| cua_driver_core::desktop_state::foreground::operation_deadline(focus_wait));
     let focus_guard = restore_launch_focus(focus, until).await;
     attach_launch_focus_guard(outcome, focus_guard.as_ref())
 }
@@ -701,9 +706,7 @@ fn resolve_launched_windows(
     loop {
         // A popup of a running app is new and carries the app's class, but
         // no launch opened it.
-        let all = crate::wayland::kwin_capture::without_popups(
-            crate::wayland::list_windows_dispatch(None),
-        );
+        let all = crate::wayland::without_popups(crate::wayland::list_windows_dispatch(None));
         if let Some(launched) = settle_launch(
             &all,
             launcher_pid,

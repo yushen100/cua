@@ -8,12 +8,16 @@
 //! so [`super::ext_screencopy::screenshot_toplevel`] can copy that exact
 //! toplevel on a connection of its own.
 
-use super::identity::{windows as ids, Source};
+use super::capture::{exact_toplevel, oriented_output};
+use super::compositor::{Listing, WaylandCompositor};
+use super::connection::{client_state, exposed, Client, Global, Globals};
+use super::identity::{listed_pid_ownership, windows as ids, Source};
+use super::windows::{
+    adopt_accessible, atspi_candidates, foreign_windows, native_toplevel, window_info,
+};
 use std::collections::{HashMap, HashSet};
 
-use wayland_client::{
-    event_created_child, protocol::wl_registry, Connection, Dispatch, Proxy, QueueHandle,
-};
+use wayland_client::{event_created_child, Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
     ext_foreign_toplevel_handle_v1::{self as ext_handle, ExtForeignToplevelHandleV1},
     ext_foreign_toplevel_list_v1::{
@@ -21,7 +25,9 @@ use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
     },
 };
 
+use crate::routes::{Backend, Outcome};
 use crate::x11::WindowInfo;
+use cua_driver_core::image_utils::CapturedImage;
 
 /// Globals a per-toplevel copy needs besides the list itself.
 const TOPLEVEL_CAPTURE_GLOBALS: [&str; 2] = [
@@ -52,37 +58,19 @@ struct State {
     finished: bool,
 }
 
-impl Dispatch<wl_registry::WlRegistry, ()> for State {
-    fn event(
-        state: &mut Self,
-        registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
+impl Globals for State {
+    fn global(&mut self, global: Global<'_, Self>) {
+        global.bind_to(&mut self.manager, 1);
+        for (name, advertised) in TOPLEVEL_CAPTURE_GLOBALS
+            .iter()
+            .zip(&mut self.capture_globals)
         {
-            if interface == ExtForeignToplevelListV1::interface().name {
-                state.manager = Some(registry.bind::<ExtForeignToplevelListV1, _, _>(
-                    name,
-                    version.min(1),
-                    qh,
-                    (),
-                ));
-            } else if let Some(index) = TOPLEVEL_CAPTURE_GLOBALS
-                .iter()
-                .position(|global| *global == interface)
-            {
-                state.capture_globals[index] = true;
-            }
+            *advertised |= *name == global.interface;
         }
     }
 }
+
+client_state!(State);
 
 impl Dispatch<ExtForeignToplevelListV1, ()> for State {
     fn event(
@@ -174,33 +162,6 @@ struct RawRecords {
     complete: bool,
 }
 
-/// Enumerate raw ext toplevels without merging AT-SPI metadata, preserving
-/// whether the snapshot completed cleanly with no skipped or pending entries.
-pub(crate) fn list_raw_toplevels(
-    require_capture: bool,
-) -> anyhow::Result<Option<crate::wayland_browser_cardinality::RawToplevelListing>> {
-    let Some(records) = enumerate_records(require_capture)? else {
-        return Ok(None);
-    };
-    let toplevels = records
-        .native
-        .into_iter()
-        .map(
-            |(xid, record)| crate::wayland_browser_cardinality::ForeignToplevel {
-                xid,
-                app_id: record.app_id,
-                title: record.title,
-            },
-        )
-        .collect();
-    Ok(Some(
-        crate::wayland_browser_cardinality::RawToplevelListing {
-            toplevels,
-            complete: records.complete,
-        },
-    ))
-}
-
 fn enumerate(require_capture: bool) -> anyhow::Result<Option<Vec<WindowInfo>>> {
     let Some(records) = enumerate_records(require_capture)? else {
         return Ok(None);
@@ -230,13 +191,11 @@ fn correlate_with_host_context(
         .iter()
         .filter_map(|p| Some((p.pid, p.exe_name.as_deref()?)))
         .collect();
-    let enriched_atspi: Vec<AtspiCandidate<'_>> = atspi
-        .iter()
-        .map(|w| AtspiCandidate {
-            pid: w.pid,
-            app_name: &w.app_name,
-            title: &w.title,
-            exe_name: w.pid.and_then(|pid| exe_by_pid.get(&pid).copied()),
+    let enriched_atspi: Vec<_> = atspi_candidates(atspi)
+        .into_iter()
+        .map(|candidate| AtspiCandidate {
+            exe_name: candidate.pid.and_then(|pid| exe_by_pid.get(&pid).copied()),
+            ..candidate
         })
         .collect();
     let desktops = crate::installed_apps::lookup_desktop_entries_for_app_ids(unmatched_app_ids);
@@ -256,12 +215,12 @@ fn correlate_with_host_context(
             title: &w.title,
         })
         .collect();
-    let wayland_display = std::env::var("WAYLAND_DISPLAY")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    let display = std::env::var("DISPLAY")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
+    let named = |name| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    };
+    let (wayland_display, display) = (named("WAYLAND_DISPLAY"), named("DISPLAY"));
     let session = SessionContext {
         self_pid,
         effective_uid: euid,
@@ -321,11 +280,21 @@ fn has_other_wayland_socket(wayland_display: Option<&str>) -> bool {
             return false;
         };
         name_str != current_name
-            && name_str
-                .strip_prefix("wayland-")
-                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            && super::is_wayland_socket_name(name_str)
             && entry.file_type().is_ok_and(|ft| ft.is_socket())
     })
+}
+
+fn record_inputs(
+    native: &[(u64, ToplevelRecord)],
+) -> Vec<crate::foreign_toplevel_pid::ToplevelInput<'_>> {
+    native
+        .iter()
+        .map(|(_, record)| crate::foreign_toplevel_pid::ToplevelInput {
+            app_id: &record.app_id,
+            title: &record.title,
+        })
+        .collect()
 }
 
 fn correlate_and_merge_records(
@@ -334,25 +303,10 @@ fn correlate_and_merge_records(
     atspi: Vec<WindowInfo>,
     unambiguous: bool,
 ) -> Vec<WindowInfo> {
-    use crate::foreign_toplevel_pid::{match_atspi_exact, AtspiCandidate, ToplevelInput};
+    use crate::foreign_toplevel_pid::match_atspi_exact;
 
-    let inputs: Vec<ToplevelInput<'_>> = native
-        .iter()
-        .map(|(_, record)| ToplevelInput {
-            app_id: &record.app_id,
-            title: &record.title,
-        })
-        .collect();
-    let initial_atspi: Vec<AtspiCandidate<'_>> = atspi
-        .iter()
-        .map(|w| AtspiCandidate {
-            pid: w.pid,
-            app_name: &w.app_name,
-            title: &w.title,
-            exe_name: None,
-        })
-        .collect();
-    let exact = match_atspi_exact(&inputs, &initial_atspi, unambiguous);
+    let inputs = record_inputs(&native);
+    let exact = match_atspi_exact(&inputs, &atspi_candidates(&atspi), unambiguous);
     let unmatched_app_ids: Vec<&str> = exact
         .matched
         .iter()
@@ -382,19 +336,8 @@ pub(crate) fn correlate_unmatched_wlr_windows(
     windows: &mut [WindowInfo],
     unfiltered_atspi: Option<&[WindowInfo]>,
 ) {
-    use crate::foreign_toplevel_pid::{ExactAtspiResult, ToplevelInput, ToplevelMatch};
+    use crate::foreign_toplevel_pid::{ExactAtspiResult, ToplevelMatch};
 
-    let titles: Vec<String> = windows
-        .iter()
-        .map(|w| {
-            if w.app_name.is_empty() {
-                w.title.clone()
-            } else {
-                let suffix = format!(" [{}]", w.app_name);
-                w.title.strip_suffix(&suffix).unwrap_or(&w.title).to_owned()
-            }
-        })
-        .collect();
     let unmatched_app_ids: Vec<&str> = windows
         .iter()
         .filter(|w| w.pid.is_none() && !w.app_name.trim().is_empty())
@@ -404,14 +347,7 @@ pub(crate) fn correlate_unmatched_wlr_windows(
         return;
     }
 
-    let inputs: Vec<ToplevelInput<'_>> = windows
-        .iter()
-        .zip(&titles)
-        .map(|(w, title)| ToplevelInput {
-            app_id: &w.app_name,
-            title,
-        })
-        .collect();
+    let inputs: Vec<_> = windows.iter().map(native_toplevel).collect();
     let fetched_atspi = if unfiltered_atspi.is_none() {
         crate::atspi::list_windows(None)
     } else {
@@ -427,9 +363,9 @@ pub(crate) fn correlate_unmatched_wlr_windows(
             .iter()
             .map(|a| {
                 a.pid.is_some_and(|p| p != 0)
-                    && windows.iter().zip(&titles).any(|(w, t)| {
+                    && windows.iter().zip(&inputs).any(|(w, native)| {
                         w.pid == a.pid
-                            && ((!t.is_empty() && t == &a.title)
+                            && ((!native.title.is_empty() && native.title == a.title)
                                 || (!w.app_name.is_empty() && w.app_name == a.app_name))
                     })
             })
@@ -441,20 +377,8 @@ pub(crate) fn correlate_unmatched_wlr_windows(
             continue;
         }
         match found {
-            Some(ToplevelMatch::Atspi(index)) => {
-                let enrichment = &atspi[index];
-                window.pid = enrichment.pid;
-                if window.width == 0 || window.height == 0 {
-                    window.x = enrichment.x;
-                    window.y = enrichment.y;
-                    window.width = enrichment.width;
-                    window.height = enrichment.height;
-                }
-                window.is_on_screen = enrichment.is_on_screen;
-            }
-            Some(ToplevelMatch::Pid(pid)) => {
-                window.pid = Some(pid);
-            }
+            Some(ToplevelMatch::Atspi(index)) => adopt_accessible(window, &atspi[index]),
+            Some(ToplevelMatch::Pid(pid)) => window.pid = Some(pid),
             None => {}
         }
     }
@@ -462,23 +386,20 @@ pub(crate) fn correlate_unmatched_wlr_windows(
 
 fn enumerate_records(require_capture: bool) -> anyhow::Result<Option<RawRecords>> {
     let started = std::time::Instant::now();
-    let conn = Connection::connect_to_env()?;
-    let mut queue = conn.new_event_queue::<State>();
-    let qh = queue.handle();
-    conn.display().get_registry(&qh, ());
-
-    let mut state = State::default();
-    queue.roundtrip(&mut state)?;
-    if state.manager.is_none() {
-        return Err(super::ProtocolUnsupported("ext_foreign_toplevel_list_v1").into());
-    }
-    if require_capture && !state.capture_globals.iter().all(|advertised| *advertised) {
+    let mut client = Client::open(Connection::connect_to_env()?, State::default(), None)?;
+    exposed(&client.state.manager)?;
+    if require_capture
+        && !client
+            .state
+            .capture_globals
+            .iter()
+            .all(|advertised| *advertised)
+    {
         return Ok(None);
     }
-    for _ in 0..3 {
-        queue.roundtrip(&mut state)?;
-    }
+    client.roundtrips(3, None)?;
 
+    let state = client.state;
     let mut complete = !state.finished && state.pending.is_empty();
     let mut native = Vec::with_capacity(state.toplevels.len());
     for record in state.toplevels.into_values() {
@@ -506,25 +427,9 @@ fn merge_atspi_records(
     atspi: Vec<WindowInfo>,
     unambiguous: bool,
 ) -> Vec<WindowInfo> {
-    use crate::foreign_toplevel_pid::{
-        correlate_unmatched, match_atspi_exact, AtspiCandidate, SessionContext, ToplevelInput,
-    };
-    let inputs: Vec<ToplevelInput<'_>> = native
-        .iter()
-        .map(|(_, record)| ToplevelInput {
-            app_id: &record.app_id,
-            title: &record.title,
-        })
-        .collect();
-    let candidates: Vec<AtspiCandidate<'_>> = atspi
-        .iter()
-        .map(|w| AtspiCandidate {
-            pid: w.pid,
-            app_name: &w.app_name,
-            title: &w.title,
-            exe_name: None,
-        })
-        .collect();
+    use crate::foreign_toplevel_pid::{correlate_unmatched, match_atspi_exact, SessionContext};
+    let inputs = record_inputs(&native);
+    let candidates = atspi_candidates(&atspi);
     let exact = match_atspi_exact(&inputs, &candidates, unambiguous);
     let session = SessionContext {
         self_pid: std::process::id(),
@@ -557,28 +462,19 @@ fn apply_matches(
     let mut out = Vec::with_capacity(native.len() + atspi.len());
     let mut pid_matched = HashSet::new();
     for ((id, record), found) in native.into_iter().zip(resolved.matched) {
-        let mut window = WindowInfo {
-            xid: id,
-            pid: None,
-            app_name: record.app_id,
-            title: record.title,
-            is_on_screen: true,
-            z_index: None,
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        };
+        let mut window = window_info(
+            id,
+            None,
+            record.app_id,
+            record.title,
+            true,
+            Default::default(),
+        );
         match found {
             Some(ToplevelMatch::Atspi(index)) => {
                 let enrichment = &atspi[index];
-                window.pid = enrichment.pid;
-                window.is_on_screen = enrichment.is_on_screen;
+                adopt_accessible(&mut window, enrichment);
                 window.z_index = enrichment.z_index;
-                window.x = enrichment.x;
-                window.y = enrichment.y;
-                window.width = enrichment.width;
-                window.height = enrichment.height;
                 if window.app_name.is_empty() {
                     window.app_name = enrichment.app_name.clone();
                 }
@@ -602,9 +498,72 @@ fn apply_matches(
     out
 }
 
+/// The ext-foreign-toplevel-list protocols as a [`WaylandCompositor`]: a
+/// toplevel the compositor lists can also be copied by its identifier.
+pub(super) struct Adapter;
+
+impl WaylandCompositor for Adapter {
+    fn detect(&self) -> bool {
+        super::is_wayland()
+    }
+
+    fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
+        capture_listing().map_or(Outcome::NotApplicable, |windows| {
+            Outcome::Done((foreign_windows(windows, pid, Backend::Ext), None))
+        })
+    }
+
+    /// Copy the toplevel window `id` was listed as. When `pid` is given,
+    /// fail closed unless it is the live, verified owner of the window.
+    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
+        let Some(identifier) = identifier_for(id) else {
+            return Outcome::NotApplicable;
+        };
+        let owned = pid.map_or(Ok(()), |pid| {
+            crate::foreign_toplevel_pid::verify_capture_ownership(
+                pid,
+                id,
+                listed_pid_ownership(pid, id),
+            )
+        });
+        exact_toplevel(
+            id,
+            owned.and_then(|()| super::ext_screencopy::screenshot_toplevel(&identifier)),
+        )
+    }
+
+    fn capture_display(&self) -> Outcome<CapturedImage> {
+        oriented_output(super::ext_screencopy::capture_output().map(CapturedImage::Rgba))
+    }
+}
+
+/// Windows listed through ext-foreign-toplevel-list when the compositor can
+/// also copy each one by its handle. Sway and Umbriel, which keep their IPC
+/// ids, are asked before; the nested compositor keeps its own targets.
+pub(super) fn capture_listing() -> Option<Vec<WindowInfo>> {
+    if super::is_inject_mode() {
+        return None;
+    }
+    let windows = match list_capturable_windows() {
+        Ok(windows) => windows?,
+        Err(error) => {
+            tracing::debug!("ext toplevel capture listing unavailable: {error:#}");
+            return None;
+        }
+    };
+    // wlroots activation still resolves a window by title and app_id.
+    for window in &windows {
+        ids().name(window.xid, &window.title, &window.app_name);
+    }
+    (!windows.is_empty()).then_some(windows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wayland::capture::is_surface_identity_unproven;
+    use crate::wayland::identity::{remember_listed_windows, EXT};
+    use cua_driver_core::image_utils::RgbaFrame;
 
     fn record(identifier: &str, title: &str, app_id: &str) -> ToplevelRecord {
         ToplevelRecord {
@@ -628,8 +587,6 @@ mod tests {
             height: 600,
         }
     }
-
-    use crate::wayland::identity::EXT;
 
     #[test]
     fn merge_recovers_metadata_and_preserves_unmatched_records() {
@@ -758,5 +715,80 @@ mod tests {
         assert_eq!(out[0].pid, Some(500));
         assert_eq!(out[1].xid, 12);
         assert_eq!(out[1].pid, Some(600));
+    }
+
+    #[test]
+    fn ext_toplevel_window_capture_returns_the_toplevel_copy_without_a_crop() {
+        let frame = RgbaFrame {
+            width: 1,
+            height: 1,
+            rgba: vec![7; 4],
+        };
+        let Outcome::Done(CapturedImage::Rgba(copy)) =
+            exact_toplevel(0xF000_0000, Ok(frame.clone()))
+        else {
+            panic!("an ext-listed window should capture through its toplevel source");
+        };
+        assert_eq!(copy, frame);
+        assert!(
+            matches!(Adapter.capture_window(0x2962, None), Outcome::NotApplicable),
+            "a window not listed through ext-foreign-toplevel-list takes the next route"
+        );
+    }
+
+    #[test]
+    fn refused_ext_toplevel_copy_fails_closed_naming_the_cause() {
+        let Outcome::Refused(error) = exact_toplevel(
+            0xF000_0000,
+            Err(anyhow::anyhow!(
+                "compositor does not expose \
+                 ext_foreign_toplevel_image_capture_source_manager_v1"
+            )),
+        ) else {
+            panic!("a refused toplevel copy must not fall back to a crop");
+        };
+
+        assert!(is_surface_identity_unproven(&error));
+        assert_eq!(
+            error.to_string(),
+            "surface_identity_unproven: Wayland capture cannot prove pixels belong to window \
+             4026531840: ext toplevel capture: compositor does not expose \
+             ext_foreign_toplevel_image_capture_source_manager_v1"
+        );
+    }
+
+    #[test]
+    fn ext_toplevel_capture_refuses_unproven_and_mismatched_pid() {
+        let id = test_register_identifier("opaque-9668-ownership");
+        let self_pid = std::process::id();
+
+        // Unattributed toplevel: requesting capture with any explicit PID fails closed.
+        let Outcome::Refused(unknown) = Adapter.capture_window(id, Some(self_pid)) else {
+            panic!("unattributed ext toplevel capture must fail closed");
+        };
+        assert!(is_surface_identity_unproven(&unknown), "{unknown}");
+        assert!(unknown.to_string().contains("cannot verify"), "{unknown}");
+
+        // Record self_pid as the live owner; a different PID must still be refused.
+        remember_listed_windows(
+            &[WindowInfo {
+                xid: id,
+                pid: Some(self_pid),
+                app_name: "com.system76.CosmicTerm".into(),
+                title: "Terminal".into(),
+                is_on_screen: true,
+                z_index: None,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            }],
+            None,
+        );
+        let Outcome::Refused(wrong) = Adapter.capture_window(id, Some(u32::MAX - 3)) else {
+            panic!("mismatched PID ext toplevel capture must fail closed");
+        };
+        assert!(is_surface_identity_unproven(&wrong), "{wrong}");
+        assert!(wrong.to_string().contains("belongs to pid"), "{wrong}");
     }
 }

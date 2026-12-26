@@ -111,12 +111,7 @@ const TOPICS: &[Topic] = &[
     Topic {
         name: "browser",
         summary: "browser setup, window binding and tab CDP commands",
-        parts: &[
-            any("BROWSER.md", "Choose the page-aware route first"),
-            any("BROWSER.md", "1. Select an exact native window"),
-            any("BROWSER.md", "3. Work on the bound tab"),
-            any("BROWSER.md", "Recovery"),
-        ],
+        parts: &[any("BROWSER.md", "Browser automation")],
     },
     Topic {
         name: "permissions",
@@ -138,11 +133,8 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "batching",
-        summary: "run_steps and run_script: several actions in one call",
-        parts: &[
-            any("WORKFLOW.md", "Batch known actions"),
-            any("WORKFLOW.md", "Script a flow"),
-        ],
+        summary: "run_steps: several actions in one call",
+        parts: &[any("WORKFLOW.md", "Batch known actions")],
     },
     Topic {
         name: "menus",
@@ -307,7 +299,7 @@ pub fn description_hint(tool: &str) -> Option<&'static str> {
             "Setup and recovery: `get_guide({topic:\"browser\"})`."
         }
         "check_permissions" => "How to get them granted: `get_guide({topic:\"permissions\"})`.",
-        "run_steps" | "run_script" => "Batching rules: `get_guide({topic:\"batching\"})`.",
+        "run_steps" => "Batching rules: `get_guide({topic:\"batching\"})`.",
         "invoke_menu" => "Menu paths and refusals: `get_guide({topic:\"menus\"})`.",
         "click" | "type_text" | "press_key" => {
             "Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`)."
@@ -446,6 +438,58 @@ mod tests {
     }
 
     #[test]
+    fn browser_topic_returns_the_complete_browser_guide_with_setup_and_refusals() {
+        let raw = embedded_file("BROWSER.md").unwrap().trim_end();
+        for platform in Platform::ALL {
+            let guide = guide_for("browser", platform).unwrap();
+            assert!(
+                guide.text.contains(raw),
+                "browser guide drifted out of sync with BROWSER.md on {platform:?}"
+            );
+            for expected in [
+                "## 1. Isolated browser",
+                "## 2. Existing-profile setup",
+                "## 3. Native fallback",
+                "## 4. Refusals and recovery",
+                "--grant existing-profile",
+                "chrome://inspect/#remote-debugging",
+                "isolated_new",
+                "remote_debugging_off",
+                "launch_grant_required",
+                "browser_profile_unreadable",
+                "browser_consent_revoked",
+                "prompt_needs_foreground",
+                "get_window_state",
+                "computer",
+                "CLI named session",
+                "browser_prepare",
+                "get_browser_state",
+                "browser_cdp",
+            ] {
+                assert!(
+                    guide.text.contains(expected),
+                    "browser guide missing {expected:?} on {platform:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn drag_topic_mentions_drag_and_cdp_mouse_events_on_every_platform() {
+        for platform in Platform::ALL {
+            let guide = guide_for("drag", platform).unwrap();
+            assert!(
+                guide.text.contains("`drag`"),
+                "drag guide missing `drag` on {platform:?}"
+            );
+            assert!(
+                guide.text.contains("Input.dispatchMouseEvent"),
+                "drag guide missing Input.dispatchMouseEvent on {platform:?}"
+            );
+        }
+    }
+
+    #[test]
     fn topics_return_the_guidance_an_agent_needs() {
         let overview = guide_for("overview", Platform::Linux).unwrap().text;
         assert!(overview.contains("## Efficient loop"));
@@ -573,7 +617,6 @@ mod tests {
             "browser_cdp",
             "check_permissions",
             "run_steps",
-            "run_script",
             "invoke_menu",
             "click",
             "type_text",

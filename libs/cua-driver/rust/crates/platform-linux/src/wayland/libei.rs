@@ -52,7 +52,7 @@ use super::text_keys::{
 };
 use crate::input::{action::Action, Request};
 
-pub use super::PointerButton as Button;
+pub use super::pointer::PointerButton as Button;
 
 /// One evdev keyboard state transition in a [`key_sequence`] request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -596,9 +596,7 @@ fn run_calloop(context: reis::ei::Context, rx: Receiver<Cmd>) -> anyhow::Result<
 
         // The handle_command path may have queued frame() requests; flush
         // them once per loop iteration so the EIS server sees them.
-        if let Some(ctx) = state.context.as_ref() {
-            let _ = ctx.flush();
-        }
+        state.flush();
     }
 
     Ok(())
@@ -656,7 +654,7 @@ impl EisState {
     /// Mutter expects strictly increasing CLOCK_MONOTONIC microseconds
     /// within a connection, even for frames sent in the same microsecond.
     fn event_time_us(&self) -> u64 {
-        let next = super::monotonic_us().max(self.last_frame.get().saturating_add(1));
+        let next = super::pointer::monotonic_us().max(self.last_frame.get().saturating_add(1));
         self.last_frame.set(next);
         next
     }
@@ -881,18 +879,8 @@ impl EisState {
             return;
         }
         // The keymap buffer is NUL-terminated text.
-        let text = match buf.iter().position(|&b| b == 0) {
-            Some(n) => String::from_utf8_lossy(&buf[..n]).into_owned(),
-            None => String::from_utf8_lossy(&buf).into_owned(),
-        };
-        self.keymap = xkb::Keymap::new_from_string(
-            &xkb::Context::new(
-                xkb::CONTEXT_NO_DEFAULT_INCLUDES | xkb::CONTEXT_NO_ENVIRONMENT_NAMES,
-            ),
-            text,
-            xkb::KEYMAP_FORMAT_TEXT_V1,
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        );
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        self.keymap = xkb::Keymap::compile(&String::from_utf8_lossy(&buf[..end]));
     }
 
     /// True once the device THIS command needs has been negotiated and
@@ -994,10 +982,8 @@ impl EisState {
         match cmd {
             Input::WaitReady(_) => return Ok(()),
             Input::Click { x, y, button } => {
-                let device = self.pointer_device_for(*x, *y)?;
+                let (device, ptr_abs) = self.absolute_pointer(*x, *y)?;
                 let serial = self.last_serial;
-                let ptr_abs =
-                    require_device_interface::<reis::ei::PointerAbsolute>(&self.devices, &device)?;
                 let btn = require_device_interface::<reis::ei::Button>(&self.devices, &device)?;
 
                 ptr_abs.motion_absolute(*x as f32, *y as f32);
@@ -1014,10 +1000,8 @@ impl EisState {
                 button,
                 ..
             } => {
-                let device = self.pointer_device_for(*from_x, *from_y)?;
+                let (device, ptr_abs) = self.absolute_pointer(*from_x, *from_y)?;
                 let serial = self.last_serial;
-                let ptr_abs =
-                    require_device_interface::<reis::ei::PointerAbsolute>(&self.devices, &device)?;
                 let btn = require_device_interface::<reis::ei::Button>(&self.devices, &device)?;
                 // A single EIS emulation session can't span devices: the end
                 // must lie in a region of the device the start resolved to.
@@ -1035,9 +1019,7 @@ impl EisState {
                     device.frame(serial, self.event_time_us());
                     btn.button(*button as u32, reis::ei::button::ButtonState::Press);
                     device.frame(serial, self.event_time_us());
-                    if let Some(context) = self.context.as_ref() {
-                        let _ = context.flush();
-                    }
+                    self.flush();
                 })?;
                 // Bound the interpolation: run_command executes synchronously in
                 // the worker loop, so a huge step count would block EIS event
@@ -1051,9 +1033,7 @@ impl EisState {
                     req.admit(|| {
                         ptr_abs.motion_absolute(ix, iy);
                         device.frame(serial, self.event_time_us());
-                        if let Some(context) = self.context.as_ref() {
-                            let _ = context.flush();
-                        }
+                        self.flush();
                     })?;
                     if !delay.is_zero() {
                         req.pause(delay);
@@ -1063,16 +1043,12 @@ impl EisState {
                 // Once pressed, always release, including after cancellation.
                 btn.button(*button as u32, reis::ei::button::ButtonState::Released);
                 device.frame(serial, self.event_time_us());
-                if let Some(ctx) = &self.context {
-                    let _ = ctx.flush();
-                }
+                self.flush();
                 return moving;
             }
             Input::MoveAbsolute { x, y } => {
-                let device = self.pointer_device_for(*x, *y)?;
+                let (device, ptr_abs) = self.absolute_pointer(*x, *y)?;
                 let serial = self.last_serial;
-                let ptr_abs =
-                    require_device_interface::<reis::ei::PointerAbsolute>(&self.devices, &device)?;
 
                 ptr_abs.motion_absolute(*x as f32, *y as f32);
                 device.frame(serial, self.event_time_us());
@@ -1108,9 +1084,7 @@ impl EisState {
                 });
             }
         }
-        if let Some(ctx) = self.context.as_ref() {
-            let _ = ctx.flush();
-        }
+        self.flush();
         Ok(())
     }
 
@@ -1374,6 +1348,24 @@ impl EisState {
             key.modifiers.iter().rev().for_each(|&m| send(m, Released));
         }
         Ok(())
+    }
+
+    /// The device that takes absolute motion at `(x, y)`, and its interface.
+    fn absolute_pointer(
+        &self,
+        x: f64,
+        y: f64,
+    ) -> anyhow::Result<(reis::ei::Device, reis::ei::PointerAbsolute)> {
+        let device = self.pointer_device_for(x, y)?;
+        let pointer = require_device_interface(&self.devices, &device)?;
+        Ok((device, pointer))
+    }
+
+    /// Send what is queued for the EIS server.
+    fn flush(&self) {
+        if let Some(context) = &self.context {
+            let _ = context.flush();
+        }
     }
 
     /// Pick the absolute-pointer device whose announced Region contains
@@ -2950,15 +2942,7 @@ mod key_plan_tests {
     };"#;
 
     fn keymap() -> xkb::Keymap {
-        xkb::Keymap::new_from_string(
-            &xkb::Context::new(
-                xkb::CONTEXT_NO_DEFAULT_INCLUDES | xkb::CONTEXT_NO_ENVIRONMENT_NAMES,
-            ),
-            KEYMAP.to_string(),
-            xkb::KEYMAP_FORMAT_TEXT_V1,
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )
-        .expect("test keymap compiles")
+        xkb::Keymap::compile(KEYMAP).expect("test keymap compiles")
     }
 
     fn plan(text: &str) -> anyhow::Result<Vec<TypedKey>> {

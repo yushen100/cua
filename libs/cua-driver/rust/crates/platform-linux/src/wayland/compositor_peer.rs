@@ -13,7 +13,38 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub(super) use crate::proc_fs::peer_pid;
-use crate::wayland_display::{resolve_socket_path, IpcSocketState, WaylandCompositor};
+use crate::wayland_display::{resolve_socket_path, IpcCompositor, IpcSocketState};
+
+/// The first quoted string of a D-Bus reply in `gdbus` notation.
+pub(super) fn parse_quoted_string(raw: &str) -> Option<String> {
+    let start = raw.find('\'')? + 1;
+    let end = raw[start..].find('\'')? + start;
+    (end > start).then(|| raw[start..end].to_owned())
+}
+
+/// The first number of a D-Bus reply in `gdbus` notation.
+pub(super) fn parse_first_u32(raw: &str) -> Option<u32> {
+    // `gdbus call` renders typed scalars as `(uint32 6079,)`. Searching the
+    // whole string would incorrectly return the `32` in the type annotation.
+    let payload = raw.split_once("uint32").map_or(raw, |(_, payload)| payload);
+    payload
+        .split(|character: char| !character.is_ascii_digit())
+        .find(|part| !part.is_empty())?
+        .parse()
+        .ok()
+}
+
+/// This process's user, or one that owns nothing when it can't be read.
+pub(super) fn current_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata("/proc/self").map_or(u32::MAX, |process| process.uid())
+}
+
+/// Whether `XDG_CURRENT_DESKTOP` names `desktop`.
+pub(super) fn declares_desktop(desktop: &str) -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP")
+        .is_ok_and(|desktops| crate::desktop::lists_desktop(&desktops, desktop))
+}
 
 pub(super) fn connect_unix(path: &Path, timeout: Duration) -> std::io::Result<UnixStream> {
     if timeout.is_zero() {
@@ -58,8 +89,9 @@ pub(super) fn probe_ipc_socket(path: &Path) -> IpcSocketState {
     if !path.is_absolute() {
         return IpcSocketState::Inconclusive;
     }
-    let timeout = crate::interaction::operation_deadline(Duration::from_millis(200))
-        .saturating_duration_since(Instant::now());
+    let timeout =
+        cua_driver_core::desktop_state::foreground::operation_deadline(Duration::from_millis(200))
+            .saturating_duration_since(Instant::now());
     match connect_unix(path, timeout) {
         Ok(stream) => {
             if peer_pid(stream.as_raw_fd()).is_ok() {
@@ -85,7 +117,7 @@ pub(super) fn probe_ipc_socket(path: &Path) -> IpcSocketState {
 /// retryable, and losing a known adapter never enables a less specific route.
 #[derive(Default)]
 pub(super) struct Session {
-    peers: std::collections::HashMap<WaylandCompositor, Option<libc::pid_t>>,
+    peers: std::collections::HashMap<IpcCompositor, Option<libc::pid_t>>,
     pub kwin: bool,
     pub shell: bool,
     pub kwin_helper: bool,
@@ -106,12 +138,12 @@ pub(super) fn session() -> std::sync::MutexGuard<'static, Session> {
 impl Session {
     fn verified(
         &mut self,
-        compositor: WaylandCompositor,
+        compositor: IpcCompositor,
         ipc: libc::pid_t,
         display: libc::pid_t,
         declared: bool,
     ) -> Result<()> {
-        use WaylandCompositor::*;
+        use IpcCompositor::*;
         if ipc != display {
             // A declared Sway desktop treats even a foreign socket as an
             // error. A nested compositor can inherit a Hyprland signature.
@@ -137,7 +169,7 @@ impl Session {
         Ok(())
     }
 
-    fn failed(&mut self, compositor: WaylandCompositor, declared: bool, error: &anyhow::Error) {
+    fn failed(&mut self, compositor: IpcCompositor, declared: bool, error: &anyhow::Error) {
         use std::io::{Error, ErrorKind};
         if !declared
             && error.downcast_ref::<Error>().is_some_and(|e| {
@@ -149,7 +181,7 @@ impl Session {
     }
 }
 
-impl WaylandCompositor {
+impl IpcCompositor {
     pub(super) fn known(self) -> Option<bool> {
         session().peers.get(&self).map(Option::is_some)
     }
@@ -213,7 +245,7 @@ impl WaylandCompositor {
 mod tests {
     use super::*;
     use std::io::{Error, ErrorKind};
-    use WaylandCompositor::*;
+    use IpcCompositor::*;
 
     #[test]
     fn same_peer_is_required_and_losing_a_known_session_does_not_enable_fallback() {

@@ -13,6 +13,7 @@ mod browser;
 mod camera;
 mod context;
 mod journal;
+mod lookup;
 mod os;
 mod preview;
 mod program;
@@ -113,6 +114,33 @@ async fn call(driver: &Driver, name: &str, args: Value) -> Result<ToolResult> {
     let result = invoke(driver, name, args).await;
     // On loss of identity, discard the result. A dispatched operation has
     // an unknown receipt and must never be automatically replayed.
+    driver.target.verify()?;
+    result
+}
+
+/// Trusted internal `browser_cdp` read for packed `browser`'s pinned read-only
+/// `view.js` snapshot. All caller-supplied steps must use [`call`].
+async fn call_browser_view(driver: &Driver, mut args: Value) -> Result<ToolResult> {
+    driver.target.verify()?;
+    use cua_driver_core::desktop_state::DesktopMode;
+    let mode = if driver.foreground {
+        DesktopMode::Foreground
+    } else {
+        DesktopMode::Background
+    };
+    let result = mode
+        .scope(async {
+            let transport = driver
+                .transport
+                .as_deref()
+                .context("internal browser view requires a desktop transport session")?;
+            scope_label(&mut args, &driver.scope, transport);
+            crate::proxy::stamp_direct_session_identity(&mut args, transport);
+            Box::pin(driver.sdk.call_browser_view_from_trusted_adapter(args))
+                .await
+                .map_err(anyhow::Error::from)
+        })
+        .await;
     driver.target.verify()?;
     result
 }
@@ -349,7 +377,9 @@ fn dispatched(direct: bool, data: &Value) -> bool {
 // SDK recovery advice can refer to arguments the live actor cannot send.
 // Translate only typed failures, never provider text or app content.
 fn failure_hint(code: Option<&str>, step: &Value) -> Option<&'static str> {
-    if code == Some("background_unavailable") || step["code"] == "background_unavailable" {
+    if step["reason"] == "earlier_call_failed" {
+        Some("An earlier call may have taken effect. Check the target in the new view before another action.")
+    } else if code == Some("background_unavailable") || step["code"] == "background_unavailable" {
         if step["tool"] == "click" {
             Some("background_unavailable. Use set directly on a field or combo box. Only the host can grant foreground input.")
         } else {
@@ -361,8 +391,6 @@ fn failure_hint(code: Option<&str>, step: &Value) -> Option<&'static str> {
         Some("target_occluded. Choose an exposed path between the same controls. For a vertical drag, try another x within both rows.")
     } else if code == Some("set_value_unavailable") || step["code"] == "set_value_unavailable" {
         Some("No accessibility write route. Inspect the field first. For Chromium/Electron, type into the field or use an approved browser attachment.")
-    } else if step["phase"] == "find" && step["code"] == "ambiguous" {
-        Some("Ambiguous name. No input sent for this action. Choose a numbered row from the new view or use a more exact name.")
     } else {
         None
     }
@@ -928,7 +956,8 @@ impl Live {
         };
         // Subscribe before the authoritative window read. A modal can
         // open without repainting its parent.
-        let mut events = cua_driver_core::desktop_state::desktop().subscribe();
+        let desktop = cua_driver_core::desktop_state::desktop();
+        let mut seen = desktop.snapshot();
         loop {
             let now = self.windows(log).await?;
             if !stable(&self.windows, &now, camera.window)
@@ -938,7 +967,7 @@ impl Live {
                 return Ok(now);
             }
             let ready = tokio::select! {
-                _ = events.structure_changed(Duration::from_millis(120)) => false,
+                _ = desktop.structure_changed(&mut seen, Duration::from_millis(120)) => false,
                 _ = tokio::time::sleep_until(end) => true,
                 _ = async {
                     match until {
@@ -967,7 +996,7 @@ impl Live {
         #[cfg(target_os = "windows")]
         let mut click_anchors = Vec::new();
         let actions = &turn.actions;
-        for (i, step) in steps.into_iter().enumerate() {
+        for (i, mut step) in steps.into_iter().enumerate() {
             let action = &actions[i];
             let n = i + 1;
             let check = frame_check(actions, i);
@@ -1027,6 +1056,18 @@ impl Live {
                 && !self.activate(view, camera, n, deadline, log).await?
             {
                 break;
+            }
+            if let Some(miss) =
+                lookup::resolve(&self.driver, view, action, &mut step, deadline).await?
+            {
+                log.push(format!("{n}. {} error: {miss}", action.name()));
+                log.receipt(false);
+                break;
+            }
+            if matches!(action, program::Action::Expect(_)) {
+                log.action(action, None, &Value::Null);
+                log.receipt(true);
+                continue;
             }
             let dispatch = self.dispatch(view.window, action.session(), step);
             #[cfg(target_os = "windows")]
@@ -1694,19 +1735,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_refused_lookup_can_suggest_a_new_row() {
+    fn only_typed_failures_are_translated_for_the_live_app() {
         let set = json!({"tool":"set_value","code":"set_value_unavailable"});
         assert!(failure_hint(None, &set).unwrap().contains("Chromium"));
         assert!(failure_hint(Some("background_unavailable"), &set)
             .unwrap()
             .contains("host"));
-        let mut step = json!({"phase":"find","code":"ambiguous"});
         assert_eq!(
-            failure_hint(None, &step),
-            Some("Ambiguous name. No input sent for this action. Choose a numbered row from the new view or use a more exact name.")
-        );
-        assert_eq!(
-            failure_hint(Some("background_unavailable"), &step),
+            failure_hint(Some("background_unavailable"), &Value::Null),
             Some("background_unavailable. Only the host can grant foreground input.")
         );
         assert!(failure_hint(
@@ -1719,9 +1755,10 @@ mod tests {
             failure_hint(Some("set_value_unavailable"), &Value::Null),
             failure_hint(None, &set)
         );
-        step["phase"] = json!("action");
-        assert_eq!(failure_hint(None, &step), None);
-        assert_eq!(failure_hint(None, &json!({"message":"ambiguous"})), None);
+        assert_eq!(
+            failure_hint(None, &json!({"message":"background_unavailable"})),
+            None
+        );
         let error = json!({"phase":"action","code":"stale","message":"No input sent."});
         assert_eq!(
             failure_receipt(Some("stale"), &error, "batch header"),
@@ -1732,6 +1769,15 @@ mod tests {
                 .chars()
                 .count(),
             1100
+        );
+    }
+
+    #[test]
+    fn an_earlier_failed_call_is_not_reported_as_missing_foreground_input() {
+        let step = json!({"code":"background_unavailable","reason":"earlier_call_failed"});
+        assert_eq!(
+            failure_hint(Some("background_unavailable"), &step),
+            Some("An earlier call may have taken effect. Check the target in the new view before another action.")
         );
     }
 

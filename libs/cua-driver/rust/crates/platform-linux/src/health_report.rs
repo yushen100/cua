@@ -39,6 +39,10 @@ pub const LINUX_CHECK_NAMES: &[&str] = &[
     NAME_WAYLAND_BACKEND,
 ];
 
+/// For a Wayland session on the X11 routes that has no X11 to reach.
+const NATIVE_BACKEND_OFF_HINT: &str = "Pure Wayland session with the native Wayland backend \
+     off: turn it on by setting CUA_DRIVER_RS_ENABLE_WAYLAND=1, or run the target under XWayland.";
+
 pub struct LinuxHealthProvider;
 
 #[async_trait]
@@ -159,8 +163,7 @@ async fn check_ax_capability() -> CheckEntry {
          Point XAUTHORITY at the Xwayland '-auth' cookie file, or restart the \
          cua-driver daemon — it auto-discovers the cookie from /proc at startup."
     } else if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
-        "Pure Wayland session: opt into the experimental Wayland backend by \
-         setting CUA_DRIVER_RS_ENABLE_WAYLAND=1, or run the target under XWayland."
+        NATIVE_BACKEND_OFF_HINT
     } else {
         "Set DISPLAY (X11) — under Wayland, run via XWayland or expose XDG_SESSION_TYPE=x11."
     };
@@ -255,8 +258,7 @@ async fn check_screen_capture_capability() -> CheckEntry {
         return entry;
     }
     let hint = if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
-        "Pure Wayland session: opt into the experimental Wayland backend by \
-         setting CUA_DRIVER_RS_ENABLE_WAYLAND=1, or run the target under XWayland."
+        NATIVE_BACKEND_OFF_HINT
     } else {
         "Set DISPLAY (X11). Pure Wayland sessions require an XWayland bridge for capture."
     };
@@ -385,8 +387,8 @@ fn kwin_capture_first(kwin: &KwinSwitch) -> Option<CheckEntry> {
 
 /// `wayland_backend` doctor entry — surfaces which wlroots manager globals
 /// the running compositor advertises. Skipped on non-Wayland sessions and
-/// when the experimental Wayland backend isn't opted into, so X11 users see
-/// a neutral skip rather than a confusing failure.
+/// while the native Wayland backend is off, so X11 users see a neutral skip
+/// rather than a confusing failure.
 async fn check_wayland_backend() -> CheckEntry {
     if crate::desktop::desktop() == crate::desktop::Desktop::X11 {
         return CheckEntry::skip(
@@ -394,15 +396,8 @@ async fn check_wayland_backend() -> CheckEntry {
             "No WAYLAND_DISPLAY in the environment — not a Wayland session.",
         );
     }
-    if !wayland_opt_in_enabled() {
-        return CheckEntry::skip(
-            NAME_WAYLAND_BACKEND.to_owned(),
-            format!(
-                "Wayland session detected, but the experimental backend is opt-in. \
-                 Set {}=1 to enable native Wayland and re-run doctor.",
-                wayland_env_name()
-            ),
-        );
+    if !is_wayland_session() {
+        return native_backend_off_entry(crate::desktop::wayland_choice());
     }
     let snap = match tokio::task::spawn_blocking(probe_wayland_managers).await {
         Ok(Ok(snap)) => snap,
@@ -421,19 +416,19 @@ async fn check_wayland_backend() -> CheckEntry {
             );
         }
     };
-    let remote_desktop_portal_reachable = if portal_input_enabled() {
+    let probe = if portal_input_enabled() {
         tokio::task::spawn_blocking(probe_portal_remote_desktop)
             .await
             .ok()
             .and_then(|r| r.ok())
-            .unwrap_or(false)
     } else {
-        false
+        None
     };
+    let remote_desktop = remote_desktop_portal(probe);
     let mut entry = classify_wayland_backend(
         &snap,
         portal_input_enabled(),
-        remote_desktop_portal_reachable,
+        &remote_desktop,
         target_activation_available(),
     );
     if let Some(note) = tokio::task::spawn_blocking(compositor_note)
@@ -446,10 +441,110 @@ async fn check_wayland_backend() -> CheckEntry {
     entry
 }
 
+/// The skip for a Wayland session on the X11 routes, naming why: the env var
+/// says so, or the compositor is not one the backend is on by default for.
+fn native_backend_off_entry(choice: Option<bool>) -> CheckEntry {
+    use crate::desktop::ENABLE_WAYLAND_ENV;
+    let reason = if choice == Some(false) {
+        format!("{ENABLE_WAYLAND_ENV} turns the native backend off")
+    } else {
+        "the native backend is not on by default for this compositor".to_owned()
+    };
+    CheckEntry::skip(
+        NAME_WAYLAND_BACKEND.to_owned(),
+        format!(
+            "Wayland session detected, but {reason}. Set {ENABLE_WAYLAND_ENV}=1 to turn it \
+             on and re-run doctor."
+        ),
+    )
+}
+
+/// What doctor learned about the RemoteDesktop portal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RemoteDesktopPortal {
+    Unreachable,
+    Reachable,
+    /// The frontend exports RemoteDesktop, but the backend it routes to
+    /// offers no keyboard or pointer and refuses a session (#3638).
+    NoInputDevices {
+        message: String,
+        hint: String,
+    },
+}
+
+/// The frontend's RemoteDesktop, as doctor sees it.
+#[cfg_attr(
+    not(all(target_os = "linux", feature = "portal-input")),
+    allow(dead_code)
+)]
+enum RemoteDesktopProbe {
+    NotExported,
+    /// `devices` is `AvailableDeviceTypes` (keyboard 1, pointer 2,
+    /// touchscreen 4), when it could be read. `session_refused` is whether
+    /// a `CreateSession` call, made only when a keyboard or pointer is
+    /// missing, was refused.
+    Exported {
+        devices: Option<u32>,
+        session_refused: bool,
+    },
+}
+
+/// A missing keyboard or pointer counts only when a session was refused
+/// too; anything doctor could not read keeps the earlier verdict.
+fn remote_desktop_portal(probe: Option<RemoteDesktopProbe>) -> RemoteDesktopPortal {
+    match probe {
+        Some(RemoteDesktopProbe::Exported {
+            devices: Some(devices),
+            session_refused: true,
+        }) => match missing_devices(devices) {
+            Some((message, hint)) => RemoteDesktopPortal::NoInputDevices { message, hint },
+            None => RemoteDesktopPortal::Reachable,
+        },
+        Some(RemoteDesktopProbe::Exported { .. }) => RemoteDesktopPortal::Reachable,
+        Some(RemoteDesktopProbe::NotExported) | None => RemoteDesktopPortal::Unreachable,
+    }
+}
+
+/// `(message, hint)` when `AvailableDeviceTypes` lacks a keyboard or a
+/// pointer. The frontend copies this property from the backend it routes
+/// RemoteDesktop to when it starts, so it is 0 when that backend does not
+/// export `org.freedesktop.impl.portal.RemoteDesktop`, as
+/// `xdg-desktop-portal-kde` does not in a GNOME session. The frontend does
+/// not refresh it when a backend exports the interface later, so doctor
+/// reports it only once a session through the same route is refused too.
+fn missing_devices(devices: u32) -> Option<(String, String)> {
+    let missing: Vec<&str> = [(1, "keyboard"), (2, "pointer")]
+        .into_iter()
+        .filter(|(bit, _)| devices & bit == 0)
+        .map(|(_, name)| name)
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    Some((
+        format!(
+            "The RemoteDesktop portal is reachable, but the backend xdg-desktop-portal \
+             routes it to offers no {} (AvailableDeviceTypes is {devices}) and refused \
+             to create a session, so clicks and key presses cannot be delivered. One \
+             cause is another desktop's backend serving RemoteDesktop, such as \
+             xdg-desktop-portal-kde in a GNOME session, which does not export \
+             org.freedesktop.impl.portal.RemoteDesktop there.",
+            missing.join(" or ")
+        ),
+        "Check which backend serves RemoteDesktop: in the portals.conf xdg-desktop-portal \
+         uses (see portals.conf(5); usually ~/.config/xdg-desktop-portal/portals.conf or \
+         <desktop>-portals.conf), keep its other entries and, under `[preferred]`, set \
+         `org.freedesktop.impl.portal.RemoteDesktop=<backend>` (for example gnome). Then \
+         restart xdg-desktop-portal (`systemctl --user restart xdg-desktop-portal`) or log \
+         out and back in."
+            .to_owned(),
+    ))
+}
+
 fn classify_wayland_backend(
     snap: &WaylandManagers,
     portal_libei_enabled: bool,
-    remote_desktop_portal_reachable: bool,
+    remote_desktop: &RemoteDesktopPortal,
     target_activation_available: bool,
 ) -> CheckEntry {
     let msg = format!(
@@ -469,6 +564,14 @@ fn classify_wayland_backend(
         );
     }
     if !snap.virtual_pointer {
+        if let RemoteDesktopPortal::NoInputDevices { message, hint } = remote_desktop {
+            return CheckEntry::fail(
+                NAME_WAYLAND_BACKEND,
+                format!("No wlroots virtual-pointer advertised ({msg}). {message}"),
+                hint.clone(),
+            );
+        }
+        let remote_desktop_portal_reachable = *remote_desktop == RemoteDesktopPortal::Reachable;
         if remote_desktop_portal_reachable && target_activation_available {
             return CheckEntry::pass(
                 NAME_WAYLAND_BACKEND,
@@ -586,8 +689,7 @@ pub(crate) fn probe_a11y_bus() -> bool {
     false
 }
 
-/// True when the Wayland backend is opted in and a Wayland session is
-/// active. Wrapper around `wayland::is_wayland()` so non-Linux builds of
+/// True when this session takes the native Wayland backend. Wrapper around `wayland::is_wayland()` so non-Linux builds of
 /// this file compile (the `wayland` module is gated on `target_os = linux`).
 #[cfg(target_os = "linux")]
 fn is_wayland_session() -> bool {
@@ -597,26 +699,6 @@ fn is_wayland_session() -> bool {
 #[cfg(not(target_os = "linux"))]
 fn is_wayland_session() -> bool {
     false
-}
-
-#[cfg(target_os = "linux")]
-fn wayland_opt_in_enabled() -> bool {
-    crate::desktop::wayland_opted_in()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn wayland_opt_in_enabled() -> bool {
-    false
-}
-
-#[cfg(target_os = "linux")]
-fn wayland_env_name() -> &'static str {
-    crate::wayland::ENABLE_WAYLAND_ENV
-}
-
-#[cfg(not(target_os = "linux"))]
-fn wayland_env_name() -> &'static str {
-    "CUA_DRIVER_RS_ENABLE_WAYLAND"
 }
 
 #[cfg(target_os = "linux")]
@@ -631,8 +713,7 @@ fn portal_input_enabled() -> bool {
 
 #[cfg(target_os = "linux")]
 fn target_activation_available() -> bool {
-    crate::wayland::kwin_helper::available()
-        || crate::wayland::shell_helper::list_windows(None).is_some()
+    crate::wayland::compositor::activates_by_helper()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -642,7 +723,7 @@ fn target_activation_available() -> bool {
 
 #[cfg(target_os = "linux")]
 fn compositor_note() -> Option<String> {
-    crate::wayland::niri::health_note().or_else(crate::wayland::kwin_access::health_note)
+    crate::wayland::compositor::health_note()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -677,10 +758,11 @@ fn probe_portal_screenshot() -> anyhow::Result<bool> {
 }
 
 #[cfg(all(target_os = "linux", feature = "portal-input"))]
-fn probe_portal_remote_desktop() -> anyhow::Result<bool> {
+fn probe_portal_remote_desktop() -> anyhow::Result<RemoteDesktopProbe> {
     use ashpd::desktop::remote_desktop::RemoteDesktop;
     crate::session_bus::run(async {
-        let probe = tokio::time::timeout(crate::wayland::portal::PROBE_TIMEOUT, async {
+        let timeout = crate::wayland::portal::PROBE_TIMEOUT;
+        let probe = tokio::time::timeout(timeout, async {
             let connection = crate::wayland::portal::fresh_session_connection().await?;
             RemoteDesktop::with_connection(connection)
                 .await
@@ -690,14 +772,50 @@ fn probe_portal_remote_desktop() -> anyhow::Result<bool> {
 
         match probe {
             Err(_) => Err(anyhow::anyhow!("portal RemoteDesktop probe timed out")),
-            Ok(Ok(_)) => Ok(true),
+            Ok(Ok(portal)) => {
+                // A read that fails or times out keeps the old verdict.
+                let devices = tokio::time::timeout(timeout, portal.available_device_types())
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .map(|d| d.bits());
+                // `$LIBEI_SOCKET` bypasses the portal for input.
+                let suspect = devices.is_some_and(|d| missing_devices(d).is_some())
+                    && std::env::var_os("LIBEI_SOCKET").is_none();
+                // A session is created only to see whether the routed
+                // backend takes it, and closed at once. Creating one
+                // shows no consent dialog; that comes with Start.
+                let session_refused = suspect
+                    && tokio::time::timeout(timeout, async {
+                        use ashpd::desktop::CreateSessionOptions;
+                        match portal.create_session(CreateSessionOptions::default()).await {
+                            Ok(session) => {
+                                let _ = session.close().await;
+                                false
+                            }
+                            Err(e) => matches!(e, ashpd::Error::Response(_)),
+                        }
+                    })
+                    .await
+                    .unwrap_or(false);
+                Ok(RemoteDesktopProbe::Exported {
+                    devices,
+                    session_refused,
+                })
+            }
             Ok(Err(e)) => {
                 let msg = format!("{e}");
-                if msg.contains("ServiceUnknown")
+                // The frontend runs but does not export RemoteDesktop.
+                let not_found = matches!(
+                    e.downcast_ref::<ashpd::Error>(),
+                    Some(ashpd::Error::PortalNotFound(_))
+                );
+                if not_found
+                    || msg.contains("ServiceUnknown")
                     || msg.contains("NameHasNoOwner")
                     || msg.contains("NotFound")
                 {
-                    Ok(false)
+                    Ok(RemoteDesktopProbe::NotExported)
                 } else {
                     Err(anyhow::anyhow!("portal RemoteDesktop probe failed: {e}"))
                 }
@@ -707,8 +825,8 @@ fn probe_portal_remote_desktop() -> anyhow::Result<bool> {
 }
 
 #[cfg(not(all(target_os = "linux", feature = "portal-input")))]
-fn probe_portal_remote_desktop() -> anyhow::Result<bool> {
-    Ok(false)
+fn probe_portal_remote_desktop() -> anyhow::Result<RemoteDesktopProbe> {
+    Ok(RemoteDesktopProbe::NotExported)
 }
 
 /// Stub of `wayland::WaylandManagers` so off-Linux builds compile. Always
@@ -768,6 +886,26 @@ mod tests {
 
     const TURN_ON_AGAIN: &str = "KWin 6.7 and older refuse this executable and capture \
          falls back; run `cua-driver kwin-capture on` again.";
+
+    #[test]
+    fn a_session_on_the_x11_routes_says_why_the_native_backend_is_off() {
+        for (choice, reason) in [
+            (
+                Some(false),
+                "CUA_DRIVER_RS_ENABLE_WAYLAND turns the native backend off",
+            ),
+            (None, "not on by default for this compositor"),
+        ] {
+            let entry = native_backend_off_entry(choice);
+            assert_eq!(entry.status, CheckStatus::Skip);
+            assert!(
+                entry.message.contains(reason)
+                    && entry.message.contains("CUA_DRIVER_RS_ENABLE_WAYLAND=1"),
+                "{choice:?}: {}",
+                entry.message
+            );
+        }
+    }
 
     #[test]
     fn an_unreadable_x11_root_is_named_instead_of_reported_as_plain_functional() {
@@ -890,7 +1028,7 @@ mod tests {
             wl_shm: true,
         };
 
-        let entry = classify_wayland_backend(&snap, true, true, true);
+        let entry = classify_wayland_backend(&snap, true, &RemoteDesktopPortal::Reachable, true);
 
         assert_eq!(entry.status, CheckStatus::Pass);
         assert!(entry.message.contains("portal/libei"), "{}", entry.message);
@@ -908,7 +1046,7 @@ mod tests {
             wl_shm: true,
         };
 
-        let entry = classify_wayland_backend(&snap, true, false, false);
+        let entry = classify_wayland_backend(&snap, true, &RemoteDesktopPortal::Unreachable, false);
 
         assert_eq!(entry.status, CheckStatus::Fail);
         assert!(entry.message.contains("portal/libei"), "{}", entry.message);
@@ -930,7 +1068,7 @@ mod tests {
             wl_shm: true,
         };
 
-        let entry = classify_wayland_backend(&snap, true, true, false);
+        let entry = classify_wayland_backend(&snap, true, &RemoteDesktopPortal::Reachable, false);
 
         assert_eq!(entry.status, CheckStatus::Fail);
         assert!(
@@ -943,6 +1081,79 @@ mod tests {
             "{}",
             entry.message
         );
+    }
+
+    #[test]
+    fn wayland_backend_fails_when_the_portal_backend_offers_no_input_devices() {
+        let snap = WaylandManagers {
+            foreign_toplevel: false,
+            screencopy: false,
+            ext_image_copy_capture: false,
+            ext_output_image_capture_source: false,
+            virtual_pointer: false,
+            wl_shm: true,
+        };
+        let (message, hint) = missing_devices(0).unwrap();
+        let entry = classify_wayland_backend(
+            &snap,
+            true,
+            &RemoteDesktopPortal::NoInputDevices {
+                message: message.clone(),
+                hint: hint.clone(),
+            },
+            true,
+        );
+
+        assert_eq!(entry.status, CheckStatus::Fail);
+        assert!(entry.message.ends_with(&message), "{}", entry.message);
+        assert!(
+            message.contains("offers no keyboard or pointer (AvailableDeviceTypes is 0)")
+                && message.contains("xdg-desktop-portal-kde in a GNOME session"),
+            "{message}"
+        );
+        assert_eq!(entry.hint.as_deref(), Some(hint.as_str()));
+        assert!(
+            hint.contains("org.freedesktop.impl.portal.RemoteDesktop=<backend>"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn missing_devices_fail_only_when_a_session_is_refused_too() {
+        let probe = |devices, session_refused| {
+            remote_desktop_portal(Some(RemoteDesktopProbe::Exported {
+                devices,
+                session_refused,
+            }))
+        };
+        assert!(matches!(
+            probe(Some(0), true),
+            RemoteDesktopPortal::NoInputDevices { .. }
+        ));
+        // A backend that exported RemoteDesktop after the frontend started:
+        // the property stays 0, but the session goes through.
+        assert_eq!(probe(Some(0), false), RemoteDesktopPortal::Reachable);
+        assert_eq!(probe(Some(3), true), RemoteDesktopPortal::Reachable);
+        assert_eq!(probe(None, true), RemoteDesktopPortal::Reachable);
+        assert_eq!(
+            remote_desktop_portal(Some(RemoteDesktopProbe::NotExported)),
+            RemoteDesktopPortal::Unreachable
+        );
+        assert_eq!(
+            remote_desktop_portal(None),
+            RemoteDesktopPortal::Unreachable
+        );
+    }
+
+    #[test]
+    fn available_device_types_need_a_keyboard_and_a_pointer() {
+        assert!(missing_devices(1 | 2).is_none());
+        assert!(missing_devices(1 | 2 | 4).is_none());
+        assert!(missing_devices(1).unwrap().0.contains("offers no pointer"));
+        assert!(missing_devices(2 | 4)
+            .unwrap()
+            .0
+            .contains("offers no keyboard"));
     }
 
     #[tokio::test]

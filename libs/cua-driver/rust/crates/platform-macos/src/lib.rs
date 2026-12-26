@@ -35,12 +35,16 @@ pub mod document_edit;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod events;
-#[cfg(target_os = "macos")]
-pub mod fast_path_guard;
-#[cfg(target_os = "macos")]
-pub mod focus_guard;
+// Asks the system for nothing, so its tests run on every host.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub mod focus;
 #[cfg(target_os = "macos")]
 pub mod focus_steal;
+#[cfg(target_os = "macos")]
+pub mod grant_prompt;
+#[cfg(target_os = "macos")]
+pub mod hid_activity;
 #[cfg(target_os = "macos")]
 pub mod input;
 #[cfg(target_os = "macos")]
@@ -59,8 +63,6 @@ pub mod running_image;
 pub mod security_prompt;
 #[cfg(target_os = "macos")]
 pub mod session;
-#[cfg(target_os = "macos")]
-pub mod session_resources;
 #[cfg(target_os = "macos")]
 pub mod terminal;
 #[cfg(target_os = "macos")]

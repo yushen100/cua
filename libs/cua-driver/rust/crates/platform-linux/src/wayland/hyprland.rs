@@ -6,8 +6,9 @@
 //! Native IDs are full compositor addresses, never title matches or truncated
 //! protocol object IDs. IPC and capture must belong to the same compositor.
 
-use crate::wayland_display::WaylandCompositor::Hyprland;
+use crate::wayland_display::IpcCompositor::Hyprland;
 use anyhow::{bail, Context, Result};
+use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
@@ -18,7 +19,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::compositor_peer::{
-    peer_pid, wayland_connection_with_timeout, wayland_socket_with_timeout,
+    connect_unix, declares_desktop, peer_pid, wayland_connection_with_timeout,
+    wayland_socket_with_timeout,
 };
 
 const IPC_SOCKET: &str = ".socket.sock";
@@ -29,7 +31,11 @@ const QUERY_MAX_ATTEMPTS: usize = 2;
 const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 use super::frame::valid_dimensions;
 pub use super::frame::{DesktopFrame, DesktopSnapshot, FrameOutput};
+use crate::foreign_toplevel_pid::sole;
 use crate::routes::Backend;
+
+mod adapter;
+pub(super) use adapter::Adapter;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct Workspace {
@@ -144,7 +150,8 @@ impl DisplayMonitor {
         if !valid_dimensions(self.width, self.height) {
             bail!("invalid Hyprland display dimensions");
         }
-        let (width, height) = super::logical_output_size((self.width, self.height), self.transform);
+        let (width, height) =
+            super::geometry::logical_output_size((self.width, self.height), self.transform);
         let logical_width = (f64::from(width) / self.scale).round();
         let logical_height = (f64::from(height) / self.scale).round();
         if !logical_width.is_finite()
@@ -187,18 +194,6 @@ pub struct Window {
     pub focus_order: i64,
 }
 
-fn is_hyprland_desktop() -> bool {
-    desktop_names_hyprland(std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref())
-}
-
-fn desktop_names_hyprland(desktops: Option<&str>) -> bool {
-    desktops.is_some_and(|desktops| {
-        desktops
-            .split(':')
-            .any(|desktop| desktop.trim().eq_ignore_ascii_case("hyprland"))
-    })
-}
-
 /// Whether this session is Hyprland. Attests once that the Hyprland IPC socket
 /// and `WAYLAND_DISPLAY` are served by the same compositor process so a stale
 /// or inherited `HYPRLAND_INSTANCE_SIGNATURE` does not hijack or hard-error a
@@ -211,9 +206,9 @@ pub fn is_session() -> bool {
     if let Some(known) = Hyprland.known() {
         return known;
     }
-    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT);
     let ipc = connect_instance(deadline, None).map(|instance| instance.ipc);
-    Hyprland.detect(ipc, is_hyprland_desktop(), deadline)
+    Hyprland.detect(ipc, declares_desktop("hyprland"), deadline)
 }
 
 pub(super) fn ipc_path() -> Result<PathBuf> {
@@ -273,16 +268,9 @@ fn instance_dirs(runtime: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn connect_unix_with_timeout(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
-    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-    let addr = socket2::SockAddr::unix(path)?;
-    socket.connect_timeout(&addr, timeout)?;
-    Ok(socket.into())
-}
-
 /// The process serving `WAYLAND_DISPLAY`.
 fn wayland_peer_pid(deadline: Instant) -> Result<libc::pid_t> {
-    let wayland = wayland_socket_with_timeout(query_time_remaining(deadline)?)?;
+    let wayland = wayland_socket_with_timeout(Hyprland.remaining(deadline)?)?;
     peer_pid(wayland.as_raw_fd())
 }
 
@@ -303,8 +291,8 @@ fn scan_instances(
 ) -> Result<Option<Instance>> {
     if let Some(wayland_peer) = wayland_peer.or_else(|| wayland_peer_pid(deadline).ok()) {
         for dir in instance_dirs(runtime) {
-            let timeout = query_time_remaining(deadline)?;
-            let Ok(ipc) = connect_unix_with_timeout(&dir.join(IPC_SOCKET), timeout) else {
+            let timeout = Hyprland.remaining(deadline)?;
+            let Ok(ipc) = connect_unix(&dir.join(IPC_SOCKET), timeout) else {
                 continue;
             };
             if peer_pid(ipc.as_raw_fd()).is_ok_and(|peer| peer == wayland_peer) {
@@ -312,7 +300,7 @@ fn scan_instances(
             }
         }
     }
-    query_time_remaining(deadline)?;
+    Hyprland.remaining(deadline)?;
     Ok(None)
 }
 
@@ -331,7 +319,7 @@ fn connect_instance(deadline: Instant, wayland_peer: Option<libc::pid_t>) -> Res
     } else {
         let dir = configured_instance_dir()?;
         let path = dir.join(IPC_SOCKET);
-        match connect_unix_with_timeout(&path, query_time_remaining(deadline)?) {
+        match connect_unix(&path, Hyprland.remaining(deadline)?) {
             Ok(ipc) => return Ok(Instance { dir, ipc }),
             Err(error) => {
                 let gone = matches!(
@@ -355,7 +343,7 @@ fn connect_instance(deadline: Instant, wayland_peer: Option<libc::pid_t>) -> Res
 /// The directory of this session's instance, which also holds the input
 /// plugin's sockets.
 pub(super) fn instance_dir() -> Result<PathBuf> {
-    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT);
     match connect_instance(deadline, None) {
         Ok(instance) => Ok(instance.dir),
         // Without a recovered instance the configured one stands: input to a
@@ -393,7 +381,7 @@ pub(super) fn wayland_connection() -> Result<wayland_client::Connection> {
 
 /// Bind the Wayland connection to the IPC compositor before accepting pixels.
 pub(super) fn verify_capture_peer(connection: &wayland_client::Connection) -> Result<()> {
-    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT);
     let wayland_peer = peer_pid(connection.backend().poll_fd().as_raw_fd())?;
     attested_ipc_connection(deadline, wayland_peer).map(drop)
 }
@@ -411,7 +399,7 @@ fn query<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
             // desktop. Validate and open WAYLAND_DISPLAY first so a missing,
             // empty, invalid, or unreachable WAYLAND_DISPLAY is reported
             // directly instead of being masked by a missing IPC socket.
-            let wayland = wayland_connection_with_timeout(query_time_remaining(deadline)?)?;
+            let wayland = wayland_connection_with_timeout(Hyprland.remaining(deadline)?)?;
             let peer = peer_pid(wayland.backend().poll_fd().as_raw_fd())?;
             let ipc = attested_ipc_connection(deadline, peer)?;
             if expected_peer.is_some_and(|expected| expected != peer) {
@@ -425,15 +413,7 @@ fn query<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
 
 /// What is left of `cap` once capped by the action's deadline.
 fn action_capped(cap: Duration) -> Result<Duration> {
-    query_time_remaining(crate::interaction::operation_deadline(cap))
-}
-
-fn query_time_remaining(deadline: Instant) -> Result<Duration> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "Hyprland IPC query timed out").into());
-    }
-    Ok(remaining)
+    Hyprland.remaining(cua_driver_core::desktop_state::foreground::operation_deadline(cap))
 }
 
 fn is_query_timeout(error: &anyhow::Error) -> bool {
@@ -454,7 +434,7 @@ fn query_with<T: serde::de::DeserializeOwned>(
     backoff: Duration,
     mut connect: impl FnMut(Instant) -> Result<UnixStream>,
 ) -> Result<T> {
-    let deadline = crate::interaction::operation_deadline(total);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(total);
     // Keep this a closed list: a generic "j/" prefix also admits JSON-formatted
     // dispatch commands. JSON output does not imply a read-only operation.
     let read_only = matches!(
@@ -462,12 +442,13 @@ fn query_with<T: serde::de::DeserializeOwned>(
         "j/monitors" | "j/clients" | "j/activewindow" | "j/cursorpos" | "j/locked"
     );
     for attempt in 1..=QUERY_MAX_ATTEMPTS {
-        query_time_remaining(deadline)?;
+        Hyprland.remaining(deadline)?;
         let attempt_deadline = deadline.min(Instant::now() + per_attempt);
         // Connection and peer-attestation errors are permanent. Only read-only
         // request/reply timeouts below are eligible for a new query.
         let mut ipc = connect(attempt_deadline)?;
-        let reply = query_time_remaining(attempt_deadline)
+        let reply = Hyprland
+            .remaining(attempt_deadline)
             .and_then(|remaining| read_reply(&mut ipc, command.as_bytes(), remaining));
         match reply {
             Ok(bytes) => {
@@ -503,7 +484,7 @@ fn read_reply(stream: &mut UnixStream, command: &[u8], timeout: Duration) -> Res
     let mut reply = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        let remaining = query_time_remaining(deadline)?;
+        let remaining = Hyprland.remaining(deadline)?;
         stream.set_read_timeout(Some(remaining))?;
         let count = stream
             .read(&mut chunk)
@@ -557,22 +538,6 @@ fn windows_from_clients(clients: Vec<Client>, active: &HashSet<i64>) -> Result<V
     Ok(windows)
 }
 
-/// Content-free logical geometry of the desktop frame (see [`DesktopFrame`])
-/// plus its output scale. A single output's frame is its mode divided by its
-/// scale, rounded as Hyprland rounds its logical monitor size. Desktop
-/// capture, desktop action admission, and the virtual-pointer extent all use
-/// this frame, matching the logical window geometry and window captures. The
-/// common policy adapter uses it for display-scoped observation. Never
-/// substitute a screenshot, XWayland root, or guessed primary monitor here.
-pub fn screen_size() -> Result<(u32, u32, f64)> {
-    screen_size_from_monitors(query("j/monitors")?)
-}
-
-fn screen_size_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<(u32, u32, f64)> {
-    let frame = desktop_frame_from_monitors(&monitors)?;
-    Ok((frame.width, frame.height, frame.scale))
-}
-
 /// The desktop frame and every monitor in the layout with its power state
 /// and scale, both from one compositor snapshot so the size and the monitor
 /// list always describe the same layout. Sizes and positions are
@@ -624,7 +589,12 @@ fn desktop_snapshot_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<Deskt
     })
 }
 
-/// Current desktop frame spanning every powered output.
+/// Current desktop frame spanning every powered output. A single output's
+/// frame is its mode divided by its scale, rounded as Hyprland rounds its
+/// logical monitor size. Desktop capture, desktop action admission, and the
+/// virtual-pointer extent all use this frame, matching the logical window
+/// geometry and window captures. Never substitute a screenshot, XWayland root,
+/// or guessed primary monitor here.
 pub fn desktop_frame() -> Result<DesktopFrame> {
     desktop_frame_from_monitors(&query::<Vec<_>>("j/monitors")?)
 }
@@ -710,7 +680,7 @@ fn pointer_space_from_monitors(
 /// The generic path is kept only once the layout is known to be a single
 /// output: if the monitor query fails, the capture fails too, rather than
 /// copying one output of what may be a multi-monitor desktop.
-pub(super) fn composite_desktop_capture() -> Option<Result<super::CapturedImage>> {
+pub(super) fn composite_desktop_capture() -> Option<Result<CapturedImage>> {
     let monitors: Vec<DisplayMonitor> = match query("j/monitors") {
         Ok(monitors) => monitors,
         Err(error) => return Some(Err(error)),
@@ -721,27 +691,14 @@ pub(super) fn composite_desktop_capture() -> Option<Result<super::CapturedImage>
     }
     Some(
         desktop_frame_from_monitors(&monitors)
-            .and_then(|frame| super::Backend::Hyprland.compose_display(&frame)),
+            .and_then(|frame| Backend::Hyprland.compose_display(&frame)),
     )
 }
 
 /// The desktop frame and whether capturing it needs per-output composition
 /// (more than one monitor in the layout), read from one compositor snapshot.
-pub struct DesktopCapturePlan {
-    pub frame: DesktopFrame,
-    pub composite: bool,
-}
-
-pub fn desktop_capture_plan() -> Result<DesktopCapturePlan> {
-    desktop_capture_plan_from_monitors(query("j/monitors")?)
-}
-
-fn desktop_capture_plan_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<DesktopCapturePlan> {
-    let composite = monitors.len() > 1;
-    Ok(DesktopCapturePlan {
-        frame: desktop_frame_from_monitors(&monitors)?,
-        composite,
-    })
+fn desktop_capture_plan(monitors: &[DisplayMonitor]) -> Result<(DesktopFrame, bool)> {
+    Ok((desktop_frame_from_monitors(monitors)?, monitors.len() > 1))
 }
 
 pub(super) fn capture_output(name: &str) -> Result<image::RgbaImage> {
@@ -755,7 +712,7 @@ pub(super) fn capture_output(name: &str) -> Result<image::RgbaImage> {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    crate::capture::pixels(super::CapturedImage::Png(out.stdout))
+    crate::capture::pixels(CapturedImage::Png(out.stdout))
 }
 
 /// wl_output transform of the single active output. Full-display screencopy
@@ -808,7 +765,7 @@ pub(super) fn cursor_in_frame(frame: &DesktopFrame, (x, y): (f64, f64)) -> (i32,
 /// Move the pointer (`dispatch movecursor`), no button state. For the
 /// presence shape probe only.
 pub fn move_cursor(x: f64, y: f64) -> Result<()> {
-    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT);
     let mut ipc = attested_ipc_connection(deadline, wayland_peer_pid(deadline)?)?;
     let command = format!(
         "dispatch movecursor {} {}",
@@ -860,15 +817,11 @@ pub fn window_for_address(address: u64) -> Option<Window> {
         .find(|w| w.address == address)
 }
 
-/// The window and its rect in the space Chromium's `Browser.getWindowBounds`
-/// reports on Hyprland: offset from its output's layout origin, in that
-/// output's device pixels. The rect is `None` when the window's output is not
-/// in the layout, so its geometry cannot be put in that space.
-pub fn browser_window(address: u64) -> Option<(Window, Option<[f64; 4]>)> {
-    let window = window_for_address(address)?;
-    let monitors: Vec<DisplayMonitor> = query("j/monitors").unwrap_or_default();
-    let bounds = output_device_rect(&window, &monitors);
-    Some((window, bounds))
+/// The window's rect as Chromium's `Browser.getWindowBounds` reports it.
+/// `None` when the window's output is not in the layout.
+pub fn browser_bounds(address: u64) -> Option<[f64; 4]> {
+    let monitors: Vec<DisplayMonitor> = query("j/monitors").ok()?;
+    output_device_rect(&window_for_address(address)?, &monitors)
 }
 
 /// Chromium on Hyprland reports window bounds relative to the window's own
@@ -901,13 +854,10 @@ fn accessibility_target(windows: &[Window], address: u64, pid: u32) -> Option<Wi
     let target = windows
         .iter()
         .find(|w| w.address == address && w.pid == pid)?;
-    (!target.title.is_empty()
-        && windows
-            .iter()
-            .filter(|w| w.pid == pid && w.title == target.title)
-            .count()
-            == 1)
-        .then(|| target.clone())
+    let named_alike = |w: &&Window| w.pid == pid && w.title == target.title;
+    sole(windows.iter().filter(named_alike))
+        .filter(|window| !window.title.is_empty())
+        .cloned()
 }
 
 /// True only when the compositor positively identifies the exact
@@ -943,9 +893,7 @@ fn pick_window_in_use(windows: &[Window], pid: u32) -> Option<u64> {
 /// The legacy PID-only bounds caller has no window identity: allow only a
 /// single mapped client. Explicit IDs never fall back to this function.
 pub fn window_for_pid(pid: u32) -> Option<Window> {
-    let mut owned = list_windows().ok()?.into_iter().filter(|w| w.pid == pid);
-    let first = owned.next()?;
-    owned.next().is_none().then_some(first)
+    sole(list_windows().ok()?.into_iter().filter(|w| w.pid == pid))
 }
 
 pub fn target_is_active(address: u64, pid: Option<u32>) -> Result<bool> {
@@ -958,10 +906,7 @@ pub fn target_is_active(address: u64, pid: Option<u32>) -> Result<bool> {
         .get("address")
         .and_then(|v| v.as_str())
         .zip(active.get("pid").and_then(|v| v.as_u64()));
-    Ok(crate::interaction::policy::focused(
-        &(format!("0x{address:x}").as_str(), u64::from(target.pid)),
-        &crate::interaction::facts::Fact::Known(observed),
-    ))
+    Ok(observed == Some((format!("0x{address:x}").as_str(), u64::from(target.pid))))
 }
 
 /// Pid of the currently focused client window, or `Ok(None)` when no client
@@ -1003,14 +948,14 @@ fn capture_target(windows: &[Window], address: u64, pid: Option<u32>) -> Result<
     Ok(target.clone())
 }
 
-pub(super) fn capture(address: u64, pid: Option<u32>) -> Result<super::RgbaFrame> {
+pub(super) fn capture(address: u64, pid: Option<u32>) -> Result<RgbaFrame> {
     let before = capture_target(&list_windows()?, address, pid)?;
     let pixels = super::hyprland_capture::capture_toplevel_frame(address, false)?;
     let after = capture_target(&list_windows()?, address, pid)?;
     if before != after {
         bail!("Hyprland target changed during capture; refresh the snapshot");
     }
-    super::fit_window(
+    super::geometry::fit_window(
         pixels.into_rgba()?,
         (before.width, before.height),
         image::imageops::FilterType::Triangle,
@@ -1023,6 +968,11 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::{UnixDatagram, UnixListener};
     use std::process::{Child, Command, Stdio};
+
+    fn screen_size_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<(u32, u32, f64)> {
+        let frame = desktop_frame_from_monitors(&monitors)?;
+        Ok((frame.width, frame.height, frame.scale))
+    }
 
     fn window(address: u64, pid: u32) -> Window {
         Window {
@@ -1450,7 +1400,7 @@ mod tests {
         }
         assert!(!is_query_timeout(&anyhow::anyhow!("identity unproven")));
         assert!(is_query_timeout(
-            &query_time_remaining(Instant::now()).unwrap_err()
+            &Hyprland.remaining(Instant::now()).unwrap_err()
         ));
     }
 
@@ -1588,7 +1538,7 @@ mod tests {
             let layout =
                 pointer_layout_from_monitors(vec![scaled_monitor(mode_w, mode_h, scale)]).unwrap();
             let (origin_x, origin_y, extent_w, extent_h) =
-                super::super::select_virtual_pointer_space((mode_w, mode_h), Some(layout));
+                super::super::layout::select_virtual_pointer_space((mode_w, mode_h), Some(layout));
             let extent = (extent_w, extent_h);
             assert_eq!((origin_x, origin_y), (0, 0), "{mode_w}x{mode_h} @ {scale}");
             assert_eq!(extent, (frame_w, frame_h), "{mode_w}x{mode_h} @ {scale}");
@@ -1796,16 +1746,15 @@ mod tests {
 
     #[test]
     fn capture_plan_composes_every_layout_with_more_than_one_monitor() {
-        let plan = desktop_capture_plan_from_monitors(vec![monitor_at("A", 0, 0)]).unwrap();
-        assert!(!plan.composite);
+        let (_, composite) = desktop_capture_plan(&[monitor_at("A", 0, 0)]).unwrap();
+        assert!(!composite);
         // A second monitor, even in standby, means the generic capture (which
         // copies one output) cannot be trusted to be the frame.
         let mut standby = monitor_at("B", 1920, 0);
         standby.dpms_status = false;
-        let plan =
-            desktop_capture_plan_from_monitors(vec![monitor_at("A", 0, 0), standby]).unwrap();
-        assert!(plan.composite);
-        assert_eq!((plan.frame.width, plan.frame.outputs.len()), (1920, 1));
+        let (frame, composite) = desktop_capture_plan(&[monitor_at("A", 0, 0), standby]).unwrap();
+        assert!(composite);
+        assert_eq!((frame.width, frame.outputs.len()), (1920, 1));
     }
 
     #[test]
@@ -1942,10 +1891,10 @@ mod tests {
         let frame = desktop_frame_from_monitors(&stacked_outputs()).unwrap();
         let layout = pointer_layout_from_monitors(stacked_outputs()).unwrap();
         let (origin_x, origin_y, extent_w, extent_h) =
-            super::super::select_virtual_pointer_space((1920, 1080), Some(layout));
+            super::super::layout::select_virtual_pointer_space((1920, 1080), Some(layout));
         for point in [(0, 0), (10, 80), (960, 1079), (960, 1080), (1919, 2159)] {
             let (layout_x, layout_y) = frame.to_layout(point.0, point.1);
-            let (abs_x, abs_y) = super::super::pointer_abs(
+            let (abs_x, abs_y) = super::super::pointer::pointer_abs(
                 origin_x, origin_y, extent_w, extent_h, layout_x, layout_y,
             );
             let landed = (
@@ -2053,10 +2002,10 @@ mod tests {
         // Virtual pointer round-trips frame points on both rotated and normal monitors.
         let layout = pointer_layout_from_monitors(monitors).unwrap();
         let (origin_x, origin_y, extent_w, extent_h) =
-            super::super::select_virtual_pointer_space((1920, 1080), Some(layout));
+            super::super::layout::select_virtual_pointer_space((1920, 1080), Some(layout));
         for point in [(0, 0), (764, 1401), (1824, 800), (3324, 1900)] {
             let (layout_x, layout_y) = frame.to_layout(point.0, point.1);
-            let (abs_x, abs_y) = super::super::pointer_abs(
+            let (abs_x, abs_y) = super::super::pointer::pointer_abs(
                 origin_x, origin_y, extent_w, extent_h, layout_x, layout_y,
             );
             let landed = (
@@ -2332,7 +2281,8 @@ mod tests {
             (Some("hyprland"), true),
             (Some("wlroots: Hyprland "), true),
         ] {
-            assert_eq!(desktop_names_hyprland(value), expected, "{value:?}");
+            let named = value.is_some_and(|value| crate::desktop::lists_desktop(value, "hyprland"));
+            assert_eq!(named, expected, "{value:?}");
         }
     }
 

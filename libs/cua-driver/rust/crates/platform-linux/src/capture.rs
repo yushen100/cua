@@ -62,12 +62,15 @@ pub(crate) fn screenshot_window_image(xid: u64) -> Result<CapturedImage> {
 /// Under a compositing window manager, locking or activating the screensaver
 /// stops painting and leaves each window's drawable and Composite backing
 /// pixmap holding the last pre-lock frame. Delegating to
-/// [`crate::screen_lock::capture_if_unlocked`] with
-/// [`crate::interaction::facts::locked`] refuses provably locked sessions
+/// [`cua_driver_core::screen_lock::capture_if_unlocked`] with
+/// [`crate::interaction::lock_probe::locked`] refuses provably locked sessions
 /// (matching `org.*.ScreenSaver.GetActive` and `logind` `LockedHint`) while
 /// admitting headless `Xvfb`, no-D-Bus, and unsupported-compositor sessions.
 fn require_x11_capture_unlocked() -> Result<()> {
-    crate::screen_lock::capture_if_unlocked(crate::interaction::facts::locked, || Ok(()))
+    cua_driver_core::screen_lock::capture_if_unlocked(
+        crate::interaction::lock_probe::locked,
+        || Ok(()),
+    )
 }
 
 /// Like [`screenshot_window_image`], returning how this capture treated the
@@ -1032,15 +1035,9 @@ impl DisplayCoverage {
 }
 
 pub(crate) fn pixels(image: CapturedImage) -> Result<image::RgbaImage> {
-    match image {
-        CapturedImage::Rgba(frame) => {
-            image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
-                .ok_or_else(|| anyhow::anyhow!("incomplete RGBA capture"))
-        }
-        CapturedImage::Png(png) => {
-            Ok(image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.into_rgba8())
-        }
-    }
+    let frame = image.into_rgba()?;
+    image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
+        .ok_or_else(|| anyhow::anyhow!("incomplete RGBA capture"))
 }
 
 pub(crate) fn rgba_frame(image: image::RgbaImage) -> RgbaFrame {
@@ -1049,6 +1046,19 @@ pub(crate) fn rgba_frame(image: image::RgbaImage) -> RgbaFrame {
         height: image.height(),
         rgba: image.into_raw(),
     }
+}
+
+/// The root window as it looks now, at video rate: through the persistent
+/// sessions that read windows, where [`screenshot_display_x11`] starts a
+/// process per call. A recording shows a locked screen as the user sees it, so
+/// this has no lock check.
+pub(crate) fn screenshot_root(root: u32) -> Result<CapturedImage> {
+    capture_window_with_backends(
+        u64::from(root),
+        capture_via_xshm,
+        capture_via_persistent_xgetimage,
+        capture_via_import,
+    )
 }
 
 pub(crate) fn screenshot_display_x11() -> Result<(CapturedImage, DisplayCoverage)> {
@@ -1314,18 +1324,20 @@ fn paint_layers(screen_w: u32, screen_h: u32, layers: &[(Rect, Vec<u8>)]) -> Vec
 /// window whose own drawable would hide the menu or dialog open over it.
 /// The rectangle is clipped to the screen.
 pub fn screenshot_root_region_png(x: i32, y: i32, width: u32, height: u32) -> Result<Vec<u8>> {
-    screenshot_root_region_png_with_overlay_report(x, y, width, height).map(|(png, _)| png)
+    screenshot_root_region_image_with_overlay_report(x, y, width, height)
+        .and_then(|(image, _)| image.into_png())
 }
 
-/// Like [`screenshot_root_region_png`], returning how this capture treated the
+/// Like [`screenshot_root_region_png`], keeping the raw pixels so the caller
+/// resizes and encodes once, and returning how this capture treated the
 /// Driver's own X11 agent-cursor overlay.
-pub(crate) fn screenshot_root_region_png_with_overlay_report(
+pub(crate) fn screenshot_root_region_image_with_overlay_report(
     x: i32,
     y: i32,
     width: u32,
     height: u32,
 ) -> Result<(
-    Vec<u8>,
+    CapturedImage,
     cursor_overlay::capture_exclusion::AgentOverlayCapture,
 )> {
     use x11rb::connection::Connection;
@@ -1373,8 +1385,12 @@ pub(crate) fn screenshot_root_region_png_with_overlay_report(
             let check = crate::overlay_capture::verify_hidden_rgba_region(
                 &mut rgba, x0, y0, w as usize, h as usize, hidden,
             );
-            let png = cua_driver_core::image_utils::encode_rgba_to_png(&rgba, w, h)?;
-            Ok::<_, anyhow::Error>((png, check))
+            let frame = RgbaFrame {
+                width: w,
+                height: h,
+                rgba,
+            };
+            Ok::<_, anyhow::Error>((CapturedImage::Rgba(frame), check))
         },
     )
 }
@@ -1386,7 +1402,7 @@ pub fn screenshot_display() -> Result<(String, u32, u32)> {
     Ok((BASE64.encode(&png_bytes), w, h))
 }
 
-pub use cua_driver_core::image_utils::{png_bytes_to_jpeg, resize_png_if_needed};
+pub use cua_driver_core::image_utils::png_bytes_to_jpeg;
 
 #[cfg(test)]
 mod tests {

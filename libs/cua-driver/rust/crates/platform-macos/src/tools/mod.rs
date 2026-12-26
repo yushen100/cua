@@ -3,8 +3,9 @@
 
 //! MCP tool implementations for macOS.
 
+mod action_common;
 mod agent_display;
-mod backend;
+pub(crate) mod backend;
 mod bring_to_front;
 mod calc_cell;
 mod capture_binding;
@@ -25,6 +26,7 @@ mod list_windows;
 mod menu_equivalent;
 mod menu_raise;
 mod pixel_route;
+mod popup;
 mod press_key;
 pub(crate) mod px_frame;
 mod scroll;
@@ -544,20 +546,56 @@ fn default_window_for_pid_in(
 }
 
 /// The caller holds the desktop lane and retains any addressed element.
-fn decide_background_window_action_blocking(
+/// Outcome of an admitted background exact-target gate.
+pub(crate) struct BackgroundGateOutcome {
+    pub(crate) under_lock: bool,
+    /// True when the gate retried at least once (i.e. paused between gathers).
+    pub(crate) retried: bool,
+    /// The target `WindowDescription` observed by the final gather attempt.
+    pub(crate) window: Option<crate::windows::WindowDescription>,
+    /// The target app's `AXFocusedWindow` observed by the final gather attempt.
+    pub(crate) focused_window: Option<crate::ax::exact_target::AxWindowId>,
+    /// `DesktopState::epoch` recorded immediately before the final gather attempt.
+    pub(crate) gate_epoch: u64,
+    /// `DesktopState::windows_epoch` recorded immediately before the final gather attempt.
+    pub(crate) gate_windows_epoch: u64,
+    /// Final `BackgroundTargetFacts` gathered for the admitted decision.
+    pub(crate) facts: cua_driver_core::background_input::BackgroundTargetFacts,
+}
+
+/// A refused background gate, with the facts that decided it.
+pub(crate) struct BackgroundGateRefusal {
+    target: cua_driver_core::background_input::ExactWindowTarget,
+    pub(crate) refusal: cua_driver_core::background_input::BackgroundRefusal,
+    pub(crate) facts: cua_driver_core::background_input::BackgroundTargetFacts,
+}
+
+impl From<BackgroundGateRefusal> for cua_driver_core::protocol::ToolResult {
+    fn from(refused: BackgroundGateRefusal) -> Self {
+        let target = refused.target;
+        background_refusal_result(target.pid, target.window_id, &refused.refusal)
+    }
+}
+
+/// Gathers fresh exact-target facts and asks the pure core for one background
+/// decision. `initial_window` is a description the caller just fetched, reused
+/// on the first gather attempt.
+fn decide_background_window(
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
     action: cua_driver_core::background_input::BackgroundAction,
     locked_input: bool,
-) -> Result<bool, cua_driver_core::protocol::ToolResult> {
+    initial_window: Option<crate::windows::WindowDescription>,
+) -> Result<BackgroundGateOutcome, BackgroundGateRefusal> {
     use cua_driver_core::background_input::{
         decide_background_input_under_lock, BackgroundInputDecision, ElementAncestry,
         ExactWindowTarget,
     };
     let target = ExactWindowTarget { pid, window_id };
-    let mut source = LiveFactSource::for_action(pid, window_id, element_ptr, action, locked_input);
-    let (facts, decision, _) = cua_driver_core::background_retry::decide_with_retry(
+    let mut source = LiveFactSource::for_action(pid, window_id, element_ptr, action, locked_input)
+        .with_initial_window(initial_window);
+    let (facts, decision, report) = cua_driver_core::background_retry::decide_with_retry(
         &mut source,
         cua_driver_core::background_retry::RetryPolicy::DEFAULT,
         |facts| {
@@ -582,10 +620,20 @@ fn decide_background_window_action_blocking(
     );
     let under_lock = locked_input && facts.screen_locked;
     match decision {
-        BackgroundInputDecision::Execute { .. } => Ok(under_lock),
-        BackgroundInputDecision::Refuse(refusal) => {
-            Err(background_refusal_result(pid, window_id, &refusal))
-        }
+        BackgroundInputDecision::Execute { .. } => Ok(BackgroundGateOutcome {
+            under_lock,
+            retried: report.gathers > 1,
+            window: source.last_window.take(),
+            focused_window: source.last_focused_window.take(),
+            gate_epoch: source.last_epoch,
+            gate_windows_epoch: source.last_windows_epoch,
+            facts,
+        }),
+        BackgroundInputDecision::Refuse(refusal) => Err(BackgroundGateRefusal {
+            target,
+            refusal,
+            facts,
+        }),
     }
 }
 
@@ -600,6 +648,13 @@ pub(crate) struct LiveFactSource {
     count_competing_keyboard: bool,
     count_locked_siblings: bool,
     started: std::time::Instant,
+    /// Optional `WindowDescription` reused only on the first gather attempt;
+    /// any subsequent retry reads fresh from WindowServer.
+    initial_window: Option<crate::windows::WindowDescription>,
+    last_window: Option<crate::windows::WindowDescription>,
+    last_focused_window: Option<crate::ax::exact_target::AxWindowId>,
+    last_epoch: u64,
+    last_windows_epoch: u64,
 }
 
 impl LiveFactSource {
@@ -611,7 +666,20 @@ impl LiveFactSource {
             count_competing_keyboard: true,
             count_locked_siblings: true,
             started: std::time::Instant::now(),
+            initial_window: None,
+            last_window: None,
+            last_focused_window: None,
+            last_epoch: 0,
+            last_windows_epoch: 0,
         }
+    }
+
+    pub(crate) fn with_initial_window(
+        mut self,
+        window: Option<crate::windows::WindowDescription>,
+    ) -> Self {
+        self.initial_window = window;
+        self
     }
 
     fn for_action(
@@ -635,13 +703,21 @@ impl LiveFactSource {
 
 impl cua_driver_core::background_retry::FactSource for LiveFactSource {
     fn gather(&mut self) -> cua_driver_core::background_input::BackgroundTargetFacts {
-        crate::ax::exact_target::gather_background_facts_for(
-            self.pid,
-            self.window_id,
-            self.element_ptr,
-            self.count_competing_keyboard,
-            self.count_locked_siblings,
-        )
+        let snap = cua_driver_core::desktop_state::desktop().snapshot();
+        let (facts, window, focused_window) =
+            crate::ax::exact_target::gather_background_facts_with_window(
+                self.pid,
+                self.window_id,
+                self.element_ptr,
+                self.count_competing_keyboard,
+                self.count_locked_siblings,
+                self.initial_window.take(),
+            );
+        self.last_window = window;
+        self.last_focused_window = focused_window;
+        self.last_epoch = snap.epoch;
+        self.last_windows_epoch = snap.windows_epoch;
+        facts
     }
     fn elapsed(&mut self) -> std::time::Duration {
         self.started.elapsed()
@@ -705,17 +781,33 @@ pub(crate) fn key_scope(
     pid: i32,
     window_id: Option<u32>,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, String> {
+    key_scope_with_focused(pid, window_id, None)
+}
+
+fn key_scope_with_focused(
+    pid: i32,
+    window_id: Option<u32>,
+    known_focused: Option<crate::ax::exact_target::AxWindowId>,
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, String> {
     match window_id {
         Some(wid) if crate::input::skylight::is_focus_without_raise_available() => {
             // GTK 3 on Quartz routes keys through the window of the event
             // only while `NSApp` is active, so its app is told it is active
             // (without being raised) before its window is made key.
-            let activation = (crate::input::pointer_toolkit::detect(pid)
+            let toolkit = crate::input::pointer_toolkit::detect(pid);
+            let activation = (toolkit
                 == Some(crate::input::pointer_toolkit::PointerReadingToolkit::GdkQuartz))
-            .then(|| crate::input::appkit_activation::ActivationLease::acquire(pid, wid))
+            .then(|| crate::input::appkit_activation::hold_active(pid, wid))
             .transpose()?;
+            // If `hold_active` activated the app, re-read AXFocusedWindow live.
+            let known_focused = known_focused.filter(|_| activation.is_none());
             let mut scope =
-                crate::input::skylight::enter_exact_window_key(pid as libc::pid_t, wid)?;
+                crate::input::skylight::enter_exact_window_key_for_toolkit_with_focused(
+                    pid as libc::pid_t,
+                    wid,
+                    toolkit,
+                    known_focused,
+                )?;
             if let Some(lease) = activation {
                 scope.hold_activation(lease);
             }
@@ -733,10 +825,26 @@ pub(crate) async fn acquire_key_scope(
     window_id: Option<u32>,
     foreground: bool,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
+    acquire_key_scope_with_focused(pid, window_id, foreground, None).await
+}
+
+/// Like [`acquire_key_scope`], reusing `known_focused` (when the desktop
+/// observer is connected and `epoch` has not changed since the gate read it)
+/// for non-VCL, non-GdkQuartz apps when `known_focused` already matches `wid`.
+pub(crate) async fn acquire_key_scope_with_focused(
+    pid: i32,
+    window_id: Option<u32>,
+    foreground: bool,
+    known_focused: Option<crate::ax::exact_target::AxWindowId>,
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
     let Some(wid) = window_id.filter(|_| !foreground) else {
         return Ok(None);
     };
-    match tokio::task::spawn_blocking(move || key_scope_or_refusal(pid, wid)).await {
+    match tokio::task::spawn_blocking(move || {
+        key_scope_or_refusal_with_focused(pid, wid, known_focused)
+    })
+    .await
+    {
         Ok(scope) => scope,
         Err(error) => Err(cua_driver_core::protocol::ToolResult::error(format!(
             "Could not prepare the key window for pid {pid}: {error}"
@@ -750,7 +858,15 @@ pub(crate) fn key_scope_or_refusal(
     pid: i32,
     wid: u32,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
-    match key_scope(pid, Some(wid)) {
+    key_scope_or_refusal_with_focused(pid, wid, None)
+}
+
+fn key_scope_or_refusal_with_focused(
+    pid: i32,
+    wid: u32,
+    known_focused: Option<crate::ax::exact_target::AxWindowId>,
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
+    match key_scope_with_focused(pid, Some(wid), known_focused) {
         Ok(scope) => Ok(scope),
         Err(_) if crate::input::skylight::windowserver_connection_invalid() => {
             Err(windowserver_connection_refusal(pid, Some(wid)))
@@ -918,30 +1034,33 @@ pub(crate) async fn gate_background_window_action(
     element_ptr: Option<usize>,
     action: cua_driver_core::background_input::BackgroundAction,
 ) -> Result<(), cua_driver_core::protocol::ToolResult> {
-    gate_background_keys(pid, window_id, element_ptr, action, false)
-        .await
-        .map(|_| ())
+    gate_background_window(pid, window_id, element_ptr, action, false, None).await??;
+    Ok(())
 }
 
-/// [`gate_background_window_action`] for pid-routed keys. With `locked_input`
-/// a locked session lets them through; `Ok(true)` says it was locked, so the
-/// caller skips the key-window records the lock leaves unconfirmable.
-pub(crate) async fn gate_background_keys(
+/// [`decide_background_window`] off the async runtime, keeping the element
+/// alive. The outer error means the facts could not be gathered.
+pub(crate) async fn gate_background_window(
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
     action: cua_driver_core::background_input::BackgroundAction,
     locked_input: bool,
-) -> Result<bool, cua_driver_core::protocol::ToolResult> {
+    initial_window: Option<crate::windows::WindowDescription>,
+) -> Result<
+    Result<BackgroundGateOutcome, BackgroundGateRefusal>,
+    cua_driver_core::protocol::ToolResult,
+> {
     let element_guard =
         element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
     tokio::task::spawn_blocking(move || {
-        decide_background_window_action_blocking(
+        decide_background_window(
             pid,
             window_id,
             element_guard.as_ref().map(|guard| guard.as_ptr()),
             action,
             locked_input,
+            initial_window,
         )
     })
     .await
@@ -949,14 +1068,38 @@ pub(crate) async fn gate_background_keys(
         cua_driver_core::protocol::ToolResult::error(format!(
             "Could not gather exact-target facts for pid {pid} window {window_id}: {error}"
         ))
-    })?
+    })
+}
+
+/// Gates an action the caller already described through `snapshot`, and gives
+/// the snapshot the window facts the gate read. Returns whether the keys go
+/// out under a lock.
+pub(crate) async fn gate_from_snapshot(
+    snapshot: &mut crate::windows::ActionWindowSnapshot,
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    action: cua_driver_core::background_input::BackgroundAction,
+    locked_input: bool,
+) -> Result<bool, cua_driver_core::protocol::ToolResult> {
+    let window = snapshot.cached_window_description(window_id).cloned();
+    let gate = gate_background_window(pid, window_id, element_ptr, action, locked_input, window);
+    let outcome = gate.await??;
+    if outcome.retried {
+        snapshot.invalidate_after_mutation();
+    }
+    if let Some(window) = outcome.window {
+        snapshot.seed_window_description(window);
+    }
+    snapshot.seed_focused_window(outcome.focused_window, outcome.gate_epoch);
+    Ok(outcome.under_lock)
 }
 
 /// Under `locked_input`: the session is still locked and `window_id` is still
 /// its pid's sole on-screen window, as the gate found it. Checked before every
 /// key goes out, since a window can open or the Mac unlock mid-call.
 pub(crate) fn locked_keys_may_send(pid: i32, window_id: u32) -> bool {
-    crate::session::screen_locked()
+    crate::session::screen_locked_fresh()
         && crate::ax::exact_target::locked_on_screen_siblings(
             window_id,
             crate::windows::pid_on_screen_windows_any_layer(pid),
@@ -1079,32 +1222,34 @@ pub(crate) async fn focus_by_pixel(
         // write so a subsequent foreground activation still records the true
         // prior frontmost app and restores it afterward (matching
         // the click handler's background hit-test focus rung).
-        let prior_front = crate::focus_guard::prior_front();
+        let prior_front = crate::key_focus_guard::KEY_FOCUS.prior();
         let write_target = element.clone();
-        let ax_written = crate::focus_guard::with_focus_suppressed(
-            Some(pid),
-            prior_front,
-            "focus_by_pixel.AXFocused",
-            || async move {
-                cua_driver_core::desktop_state::spawn_blocking(move || {
-                    let err = unsafe {
-                        crate::ax::bindings::set_bool_attr_true(
-                            write_target.as_ptr() as crate::ax::bindings::AXUIElementRef,
-                            "AXFocused",
-                        )
-                    };
-                    if err == crate::ax::bindings::kAXErrorSuccess {
-                        true
-                    } else {
-                        tracing::warn!("AXSetAttribute(AXFocused) returned {err}");
-                        false
-                    }
-                })
-                .await
-                .unwrap_or(false)
-            },
-        )
-        .await;
+        let ax_written = crate::key_focus_guard::KEY_FOCUS
+            .suppressed(
+                Some(pid),
+                prior_front,
+                "focus_by_pixel.AXFocused",
+                None,
+                || async move {
+                    cua_driver_core::desktop_state::spawn_blocking(move || {
+                        let err = unsafe {
+                            crate::ax::bindings::set_bool_attr_true(
+                                write_target.as_ptr() as crate::ax::bindings::AXUIElementRef,
+                                "AXFocused",
+                            )
+                        };
+                        if err == crate::ax::bindings::kAXErrorSuccess {
+                            true
+                        } else {
+                            tracing::warn!("AXSetAttribute(AXFocused) returned {err}");
+                            false
+                        }
+                    })
+                    .await
+                    .unwrap_or(false)
+                },
+            )
+            .await;
         match decide_ax_focus_followup(ax_written, foreground) {
             AxFocusFollowup::AwaitConfirmation {
                 escalate_on_timeout,
@@ -1145,11 +1290,11 @@ mod pixel_focus_refusal_tests {
     use super::*;
     use crate::ax::snapshot::AxSnapshot;
     use cua_driver_core::authorization::PermissionMode;
+    use cua_driver_core::observations::NATIVE_WINDOW_PIXELS_ARG;
     use cua_driver_core::protocol::{Content, ToolResult};
     use cua_driver_core::session_authorization::{
         EffectiveAuthorizationContext, SessionAuthorizationRegistry, SessionModeCeiling,
     };
-    use cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG;
     use cua_driver_core::tool::{Tool, ToolDef};
     use std::time::Duration;
 
@@ -1400,8 +1545,7 @@ mod pixel_focus_refusal_tests {
         }
 
         // Once a screenshot frame exists for the session, a click refuses
-        // with px_window_not_found; keeping that structured payload intact lets
-        // ToolRegistry attach both hint and next_call.
+        // with px_window_not_found, whose own text names the recovery.
         let session = "pixel-focus-type-missing-window";
         let seed = registry
             .invoke_with_context(
@@ -1439,17 +1583,9 @@ mod pixel_focus_refusal_tests {
             .expect("structured refusal");
         assert_eq!(structured["code"], "px_window_not_found");
         assert!(
-            structured["hint"]
-                .as_str()
-                .is_some_and(|hint| !hint.is_empty()),
-            "ToolRegistry must attach recovery hint for preserved refusal code",
-        );
-        assert_eq!(
-            structured["next_call"],
-            serde_json::json!({
-                "tool": "list_windows",
-                "arguments": { "pid": pid },
-            }),
+            first_text(&actual).contains("list_windows"),
+            "the refusal must name the recovery: {}",
+            first_text(&actual),
         );
     }
 }
@@ -1467,16 +1603,10 @@ async fn await_element_focus(
     target: &crate::ax::snapshot::RetainedElement,
     foreground: bool,
 ) -> bool {
-    let deadline = std::time::Instant::now() + PX_FOCUS_SETTLE;
-    loop {
-        tokio::time::sleep(PX_FOCUS_POLL).await;
-        if element_holds_keyboard_focus(pid, window_id, target, false, foreground).await {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-    }
+    cua_driver_core::pacing::poll_after(PX_FOCUS_SETTLE, PX_FOCUS_POLL, || {
+        element_holds_keyboard_focus(pid, window_id, target, false, foreground)
+    })
+    .await
 }
 
 /// Async wrapper around [`element_ptr_holds_keyboard_focus_sync`].
@@ -1536,7 +1666,7 @@ pub(crate) unsafe fn element_ptr_holds_keyboard_focus_sync(
         .is_some_and(|focused| !in_window(**focused));
     let focused_is_target_or_descendant = !focused_in_other_window
         && focused
-            .is_some_and(|focused| crate::fast_path_guard::is_self_or_ancestor(*focused, target));
+            .is_some_and(|focused| crate::ax::bindings::is_self_or_ancestor(*focused, target));
     let target_reports_focus = !focused_in_other_window
         && !focused_is_target_or_descendant
         && !require_app_focus
@@ -1573,16 +1703,10 @@ fn element_focus_matches(evidence: ElementFocusEvidence) -> bool {
 /// Wait up to [`PX_FOCUS_SETTLE`] for the focus-click to land on the point;
 /// whether it did.
 async fn await_pixel_focus(pid: i32, window_id: Option<u32>, x: f64, y: f64) -> bool {
-    let deadline = std::time::Instant::now() + PX_FOCUS_SETTLE;
-    loop {
-        tokio::time::sleep(PX_FOCUS_POLL).await;
-        if pixel_focus_landed(pid, window_id, x, y).await {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-    }
+    cua_driver_core::pacing::poll_after(PX_FOCUS_SETTLE, PX_FOCUS_POLL, || {
+        pixel_focus_landed(pid, window_id, x, y)
+    })
+    .await
 }
 
 /// Confirm that a focus pixel-click actually moved the application's focused
@@ -1641,7 +1765,7 @@ async fn focused_element_holds_point(
             let hit = element_at_screen_position(pid, screen_x, screen_y).filter(in_window);
             let hit = hit.as_ref();
             let focused_within_hit =
-                hit.is_some_and(|hit| crate::fast_path_guard::is_self_or_ancestor(*focused, **hit));
+                hit.is_some_and(|hit| crate::ax::bindings::is_self_or_ancestor(*focused, **hit));
             let hit_reports_focus =
                 hit.is_some_and(|hit| copy_bool_attr(**hit, "AXFocused") == Some(true));
             let hit_is_web_document = (focused_within_hit || hit_reports_focus)
@@ -1737,8 +1861,6 @@ pub struct ToolState {
     pub snapshots: Arc<Snapshots>,
     pub cursor_registry: Arc<CursorRegistry>,
     pub(crate) capture_bindings: Arc<capture_binding::MacCaptureBindings>,
-    /// The runtime registry's fast-path guard store.
-    pub(crate) guard_store: Arc<cua_driver_core::fast_path::store::GuardStore>,
     /// Global, disk-persisted config — the base layer and the only one the
     /// anonymous session / CLI writes.
     pub config: Arc<std::sync::RwLock<DriverConfig>>,
@@ -1773,7 +1895,6 @@ impl ToolState {
     ) -> Self {
         Self::new_with_runtime_services(
             Arc::new(cua_driver_core::capture_runtime::CaptureService::default()),
-            Arc::new(cua_driver_core::fast_path::store::GuardStore::new()),
             cursor_overlay_available,
             None,
             host_owns_permission_ux,
@@ -1783,7 +1904,6 @@ impl ToolState {
 
     fn new_with_runtime_services(
         capture_service: Arc<cua_driver_core::capture_runtime::CaptureService>,
-        guard_store: Arc<cua_driver_core::fast_path::store::GuardStore>,
         cursor_overlay_available: bool,
         cursor_overlay_unavailable_reason: Option<
             cua_driver_core::agent_cursor::OverlayUnavailableReason,
@@ -1802,7 +1922,6 @@ impl ToolState {
             snapshots: Arc::new(Snapshots::new()),
             cursor_registry: Arc::new(CursorRegistry::new()),
             capture_bindings: Arc::new(capture_binding::MacCaptureBindings::new(capture_service)),
-            guard_store,
             // Load persisted config from ~/.cua-driver/config.json so that
             // `cua-driver config set` changes carry over into MCP sessions.
             config: Arc::new(std::sync::RwLock::new(DriverConfig::load(
@@ -1864,21 +1983,16 @@ pub(crate) fn register_all_with_overlay_reason(
     // from elements no caller sets a timeout on, so one blocked app cannot
     // hold a tool for the system's longer default.
     crate::ax::responsiveness::install_default_messaging_timeout();
+    crate::session::install_screen_lock_observer();
     cua_driver_core::desktop_state::desktop().install(crate::events::watch);
     let state = Arc::new(ToolState::new_with_runtime_services(
         registry.capture_service(),
-        registry.guard_store(),
         cursor_overlay_available,
         cursor_overlay_unavailable_reason,
         host_owns_permission_ux,
         host_bundle_id,
     ));
-    {
-        let state = state.clone();
-        registry.set_token_window_resolver(Arc::new(move |args| {
-            state.snapshots.window_for_token(args)
-        }));
-    }
+    registry.set_observations(state.snapshots.clone());
     cursor_overlay::tools::bind_sessions(
         registry,
         state.cursor_registry.clone(),
@@ -1890,10 +2004,8 @@ pub(crate) fn register_all_with_overlay_reason(
         let bindings = state.capture_bindings.clone();
         registry.retain_runtime_cleanup(move || bindings.retire_runtime());
     }
-    // Share the element cache with the recording-hook layer so it can
-    // resolve element_index → window-local screenshot coords for click.png.
-    cua_driver_core::snapshot_store::register_runtime_store(&state.snapshots);
-    crate::recording_hooks::install();
+    cua_driver_core::observations::register_runtime_store(&state.snapshots);
+    cua_driver_core::video::set_video_backend(crate::video_sckit::start);
 
     let sessions = state.session_config.clone();
     let bindings = state.capture_bindings.clone();
@@ -2186,7 +2298,6 @@ mod cursor_overlay_facility_tests {
         use cua_driver_core::agent_cursor::OverlayUnavailableReason;
         let state = Arc::new(ToolState::new_with_runtime_services(
             Arc::new(cua_driver_core::capture_runtime::CaptureService::default()),
-            Arc::new(cua_driver_core::fast_path::store::GuardStore::new()),
             false,
             Some(OverlayUnavailableReason::NoGraphicAccess),
             false,
@@ -2227,14 +2338,14 @@ mod cursor_overlay_facility_tests {
 #[cfg(test)]
 mod focus_click_tests {
     use crate::ax::snapshot::AxSnapshot;
-    use cua_driver_core::{os_backend::FocusClick, snapshot_store::SnapshotStore};
+    use cua_driver_core::{observations::Observations, os_backend::FocusClick};
 
     #[test]
     fn a_web_element_point_is_not_rescaled_by_the_screenshot_ratio() {
         // #9155: web_ax_focus_point returns native window pixels. Without the
         // marker, the driver multiplied them by the last screenshot's downscale
         // ratio (a miss), or refused when the latest read had no screenshot.
-        let store = SnapshotStore::new();
+        let store = Observations::new();
         let scale = |native| {
             let click = FocusClick {
                 pid: 1,

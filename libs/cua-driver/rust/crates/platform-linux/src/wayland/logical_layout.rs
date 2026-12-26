@@ -10,15 +10,13 @@
 //! publish, so capture and input share one frame, whatever the layout's origin.
 
 use anyhow::Context as _;
-use wayland_client::{
-    protocol::{wl_output, wl_registry},
-    Connection, Dispatch, QueueHandle,
-};
+use wayland_client::{protocol::wl_output, Connection, Dispatch, QueueHandle};
 use wayland_protocols::xdg::xdg_output::zv1::client::{
     zxdg_output_manager_v1::ZxdgOutputManagerV1,
     zxdg_output_v1::{self, ZxdgOutputV1},
 };
 
+use super::connection::{client_state, ignore_events, Client, Global, Globals};
 use super::frame::{DesktopFrame, FrameOutput};
 use crate::routes::Backend;
 
@@ -95,39 +93,17 @@ struct Report {
     outputs: Vec<(wl_output::WlOutput, Option<ZxdgOutputV1>, OutputRect)>,
 }
 
-impl Dispatch<wl_registry::WlRegistry, ()> for Report {
-    fn event(
-        state: &mut Self,
-        registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        else {
-            return;
-        };
-        state.announced.note(&interface);
-        match interface.as_str() {
-            "wl_output" => {
-                let index = state.outputs.len();
-                let output =
-                    registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, index);
-                state.outputs.push((output, None, OutputRect::default()));
-            }
-            "zxdg_output_manager_v1" => {
-                state.manager =
-                    Some(registry.bind::<ZxdgOutputManagerV1, _, _>(name, version.min(3), qh, ()));
-            }
-            _ => {}
+impl Globals for Report {
+    fn global(&mut self, global: Global<'_, Self>) {
+        self.announced.note(global.interface);
+        global.bind_to(&mut self.manager, 3);
+        if let Some(output) = global.bind_with(4, self.outputs.len()) {
+            self.outputs.push((output, None, OutputRect::default()));
         }
     }
 }
+
+client_state!(Report);
 
 impl Dispatch<wl_output::WlOutput, usize> for Report {
     fn event(
@@ -148,7 +124,7 @@ impl Dispatch<wl_output::WlOutput, usize> for Report {
                 height,
                 ..
             } => {
-                if super::is_current_output_mode(flags) {
+                if super::connection::is_current_output_mode(flags) {
                     rect.mode_width = width;
                     rect.mode_height = height;
                 }
@@ -167,7 +143,7 @@ impl Dispatch<wl_output::WlOutput, usize> for Report {
     }
 }
 
-wayland_client::delegate_noop!(Report: ignore ZxdgOutputManagerV1);
+ignore_events!(Report: ZxdgOutputManagerV1);
 
 impl Dispatch<ZxdgOutputV1, usize> for Report {
     fn event(
@@ -260,10 +236,20 @@ const FIRST_UNDISTORTED_RELEASE: (u32, u32) = (6, 6);
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DistortedCapture {
     pub outputs: Vec<String>,
-    pub kwin_version: String,
+    kwin_version: String,
 }
 
 impl DistortedCapture {
+    /// What a reply that shows this capture adds to its text.
+    pub(crate) fn note(&self) -> String {
+        format!(
+            "; KWin {} captures rotated output {} distorted: this screenshot does \
+             not match the screen there, and desktop input there is refused",
+            self.kwin_version,
+            self.outputs.join(", ")
+        )
+    }
+
     /// Refuse a layout point on one of these outputs: a pixel read off the
     /// screenshot there is not that point on the screen.
     pub(crate) fn admit(
@@ -392,15 +378,13 @@ const UNASKED: &str =
 
 fn query() -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
     let connection = Connection::connect_to_env().context(UNASKED)?;
-    query_on(&connection)
+    query_on(connection)
 }
 
-fn query_on(connection: &Connection) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
-    let mut queue = connection.new_event_queue::<Report>();
-    let qh = queue.handle();
-    connection.display().get_registry(&qh, ());
-    let mut report = Report::default();
-    queue.roundtrip(&mut report).context(UNASKED)?;
+fn query_on(connection: Connection) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
+    let mut client = Client::open(connection, Report::default(), None).context(UNASKED)?;
+    let qh = client.qh();
+    let report = &mut client.state;
     let Some(compositor) = report.announced.compositor() else {
         return Ok(None);
     };
@@ -413,12 +397,12 @@ fn query_on(connection: &Connection) -> anyhow::Result<Option<(Compositor, Vec<O
         let xdg = manager.get_xdg_output(&report.outputs[index].0, &qh, index);
         report.outputs[index].1 = Some(xdg);
     }
-    queue
-        .roundtrip(&mut report)
+    client
+        .roundtrip(None)
         .with_context(|| format!("{name}'s output layout could not be read"))?;
     Ok(Some((
         compositor,
-        report.outputs.into_iter().map(|o| o.2).collect(),
+        client.state.outputs.into_iter().map(|o| o.2).collect(),
     )))
 }
 
@@ -761,8 +745,7 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let compositor = std::thread::spawn(move || serve(server, script));
         let connection = Connection::from_backend(Backend::connect(client).unwrap());
-        let result = query_on(&connection);
-        drop(connection);
+        let result = query_on(connection);
         compositor.join().unwrap();
         result
     }
