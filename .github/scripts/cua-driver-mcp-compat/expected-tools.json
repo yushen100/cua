@@ -6,15 +6,14 @@
     "computer"
   ],
   "outputSchemaCountByPlatform": {
-    "darwin": 21,
-    "linux": 22,
-    "win32": 21
+    "darwin": 22,
+    "linux": 23,
+    "win32": 22
   },
   "baseTools": [
     "bring_to_front",
     "browser_cdp",
     "browser_prepare",
-    "check_for_update",
     "check_permissions",
     "click",
     "clipboard_read",
@@ -25,12 +24,11 @@
     "get_browser_state",
     "get_config",
     "get_desktop_state",
-    "get_guide",
     "get_recording_state",
     "get_session",
     "get_window_state",
     "health_report",
-    "install_extension",
+    "hover",
     "invoke_menu",
     "kill_app",
     "launch_app",

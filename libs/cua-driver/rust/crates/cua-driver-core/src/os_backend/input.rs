@@ -4,10 +4,10 @@
 //! Resolve a command once, before the adapter can move the pointer or send
 //! keys. The retained element stays in its native snapshot representation.
 
-use super::OsBackend;
+use super::{Clicks, OsBackend, OsCapabilities, Refusal};
 use crate::{
-    call::{Call, Pixels},
-    delivery::DeliveryMode,
+    command::DeliveryMode,
+    command::{Call, Pixels},
     element_token::ResolvedElement,
     observations::SnapshotPayload,
     protocol::ToolResult,
@@ -16,8 +16,7 @@ use crate::{
     tool_args::{parse_typed_projection, ArgsExt},
 };
 use cua_driver_contract::{
-    ClickButton, DragInput, Platform, PressKeyInput, ScrollBy, ScrollDirection, ScrollInput,
-    TypeTextInput,
+    ClickButton, DragInput, PressKeyInput, ScrollBy, ScrollDirection, ScrollInput, TypeTextInput,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -50,7 +49,7 @@ pub struct Input<B: OsBackend, T> {
 
 /// The process a call names, by pid or by the token of an element in it.
 fn target_pid<B: OsBackend>(os: &B, args: &Value, call: &Call) -> Result<u32, ToolResult> {
-    let pid = if B::PLATFORM == Platform::Macos {
+    let pid = if os.capabilities().token_names_pid {
         os.snapshots().target_pid(args)? as u32
     } else {
         args.require_u32("pid")?
@@ -71,17 +70,18 @@ impl<B: OsBackend, T> Input<B, T> {
         os: &B,
         args: &Value,
         name: &str,
+        call: Call,
         parse: impl FnOnce(bool) -> Result<T, ToolResult>,
     ) -> Result<Self, ToolResult> {
-        let call = Call::parse(args);
+        let windows_alone = os.capabilities().windows_without_pid;
         let desktop = args.get("pid").is_none()
-            && if B::PLATFORM == Platform::Linux {
+            && if windows_alone {
                 call.desktop_frame
             } else {
                 call.desktop_scope && args.get("window_id").is_none()
             };
         let action = parse(desktop)?;
-        let pid = if desktop || B::PLATFORM == Platform::Linux && args.get("pid").is_none() {
+        let pid = if desktop || windows_alone && args.get("pid").is_none() {
             0
         } else {
             target_pid(os, args, &call)?
@@ -137,8 +137,8 @@ impl<B: OsBackend, T> Input<B, T> {
 }
 
 impl<B: OsBackend> Input<B, Key> {
-    pub(super) fn key(os: &B, args: &Value) -> Result<Self, ToolResult> {
-        Self::keyboard(os, args, "press_key", |desktop| {
+    pub(crate) fn key(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
+        Self::keyboard(os, args, "press_key", call, |desktop| {
             let (key, modifiers) = if desktop {
                 let input = parse_typed_projection::<PressKeyInput>("press_key", args)?;
                 (input.key, input.modifiers.unwrap_or_default())
@@ -155,8 +155,8 @@ impl<B: OsBackend> Input<B, Key> {
 }
 
 impl<B: OsBackend> Input<B, Text> {
-    pub(super) fn text(os: &B, args: &Value) -> Result<Self, ToolResult> {
-        Self::keyboard(os, args, "type_text", |desktop| {
+    pub(crate) fn text(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
+        Self::keyboard(os, args, "type_text", call, |desktop| {
             let text = if desktop {
                 parse_typed_projection::<TypeTextInput>("type_text", args)?.text
             } else {
@@ -172,19 +172,17 @@ impl<B: OsBackend> Input<B, Text> {
 }
 
 impl<B: OsBackend> Input<B, String> {
-    pub(super) fn value(os: &B, args: &Value) -> Result<Self, ToolResult> {
-        let call = Call::parse(args);
+    pub(crate) fn value(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         let pid = target_pid(os, args, &call)?;
         let value = match &args["value"] {
             Value::String(text) => text.clone(),
-            Value::Number(number) if B::PLATFORM == Platform::Linux => number.to_string(),
-            _ if B::PLATFORM == Platform::Linux => {
+            Value::Number(number) => number.to_string(),
+            _ => {
                 return Err(
                     ToolResult::error("set_value: 'value' must be a string or a number.")
                         .with_structured(json!({"code":"invalid_arguments"})),
                 )
             }
-            _ => args.require_str("value")?,
         };
         let input = Self::resolve(os, args, call, value, false, pid)?;
         if input.index().is_none() {
@@ -194,12 +192,6 @@ impl<B: OsBackend> Input<B, String> {
         }
         Ok(input)
     }
-}
-
-/// Desktop injection is not a readback of the recipient.
-pub fn desktop_input_result(message: impl Into<String>, path: &str) -> ToolResult {
-    ToolResult::text(message.into())
-        .with_structured(json!({"scope":"desktop","path":path,"effect":"unverifiable"}))
 }
 
 pub fn invalid_pointer_arguments(tool: &str, detail: &str) -> ToolResult {
@@ -221,71 +213,219 @@ pub fn invalid_pointer_arguments(tool: &str, detail: &str) -> ToolResult {
     }))
 }
 
+/// Maximum number of waypoints accepted by `drag.path`.
+pub const MAX_DRAG_WAYPOINTS: usize = 400;
+
+/// A press at the first waypoint, held continuously through every waypoint to
+/// the last. `waypoints` always holds at least two finite points.
 #[derive(Clone)]
 pub struct Drag {
-    pub call: Call,
-    pub pid: Option<u32>,
-    pub window_id: Option<u64>,
-    pub points: [(f64, f64); 2],
+    pub waypoints: Vec<(f64, f64)>,
     pub button: String,
     pub modifiers: Vec<String>,
     pub duration_ms: u64,
     pub steps: usize,
 }
 
+impl Drag {
+    pub fn start(&self) -> (f64, f64) {
+        self.waypoints.first().copied().unwrap_or_default()
+    }
+
+    pub fn end(&self) -> (f64, f64) {
+        self.waypoints.last().copied().unwrap_or_default()
+    }
+
+    /// Motion count actually dispatched along the path (at least one step per
+    /// segment so multi-point paths visit every waypoint).
+    pub fn effective_steps(&self) -> usize {
+        self.steps
+            .max(self.waypoints.len().saturating_sub(1))
+            .max(1)
+    }
+}
+
+/// The button a window-target press uses. Backends treat an unknown name as
+/// left, so it is refused here.
+fn mouse_button(tool: &str, args: &Value) -> Result<String, ToolResult> {
+    let button = args.str_or("button", "left").to_lowercase();
+    match button.as_str() {
+        "" => Ok("left".into()),
+        "left" | "middle" | "right" => Ok(button),
+        _ => Err(ToolResult::error(format!(
+            "{tool}: unknown button \"{button}\" — expected one of left, right, middle."
+        ))),
+    }
+}
+
+#[test]
+fn a_press_refuses_an_unknown_button() {
+    for (args, expected) in [
+        (json!({}), "left"),
+        (json!({"button": ""}), "left"),
+        (json!({"button": "Right"}), "right"),
+    ] {
+        assert_eq!(mouse_button("drag", &args).unwrap(), expected);
+    }
+    for button in ["none", "side"] {
+        assert!(mouse_button("drag", &json!({ "button": button })).is_err());
+    }
+}
+
 fn drag_steps(args: &Value) -> usize {
     args.u64_or("steps", 20).clamp(1, 200) as usize
 }
 
-impl Drag {
-    pub(super) fn parse<B: OsBackend>(os: &B, args: &Value) -> Result<Self, ToolResult> {
-        let call = Call::parse(args);
+fn parse_drag_path(args: &Value) -> Result<Option<Vec<(f64, f64)>>, ToolResult> {
+    let Some(raw) = args.get("path").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let has_endpoints = ["from_x", "from_y", "to_x", "to_y"]
+        .into_iter()
+        .any(|key| args.get(key).is_some_and(|value| !value.is_null()));
+    if has_endpoints {
+        return Err(invalid_pointer_arguments(
+            "drag",
+            "pass either path or from_x/from_y/to_x/to_y, not both",
+        ));
+    }
+    let Some(items) = raw.as_array() else {
+        return Err(invalid_pointer_arguments(
+            "drag",
+            "path must be an array of [x, y] waypoint pairs",
+        ));
+    };
+    if items.len() < 2 {
+        return Err(invalid_pointer_arguments(
+            "drag",
+            "path requires at least 2 [x, y] waypoints",
+        ));
+    }
+    if items.len() > MAX_DRAG_WAYPOINTS {
+        return Err(invalid_pointer_arguments(
+            "drag",
+            &format!("path accepts at most {MAX_DRAG_WAYPOINTS} waypoints"),
+        ));
+    }
+    let mut points = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let Some(pair) = item.as_array().filter(|pair| pair.len() == 2) else {
+            return Err(invalid_pointer_arguments(
+                "drag",
+                &format!("path[{idx}] must be a 2-element [x, y] array"),
+            ));
+        };
+        let x = pair[0].as_f64().filter(|value| value.is_finite());
+        let y = pair[1].as_f64().filter(|value| value.is_finite());
+        let Some((x, y)) = x.zip(y) else {
+            return Err(invalid_pointer_arguments(
+                "drag",
+                &format!("path[{idx}] coordinates must be finite numbers"),
+            ));
+        };
+        points.push((x, y));
+    }
+    Ok(Some(points))
+}
+
+impl<B: OsBackend> Input<B, Drag> {
+    /// Both ends, scaled from the caller's pixels.
+    pub fn ends(&self, ratio: f64) -> [(f64, f64); 2] {
+        scale_points([self.action.start(), self.action.end()], ratio)
+    }
+
+    /// All ordered waypoints, scaled from the caller's pixels.
+    pub fn waypoints(&self, ratio: f64) -> Vec<(f64, f64)> {
+        self.action
+            .waypoints
+            .iter()
+            .map(|&(x, y)| (x * ratio, y * ratio))
+            .collect()
+    }
+
+    pub(crate) fn drag(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         let desktop =
             call.desktop_scope && args.get("pid").is_none() && args.get("window_id").is_none();
         let window_id = args.opt_u64("window_id");
-        let (pid, points, button, modifiers) = if desktop {
-            let d = parse_typed_projection::<DragInput>("drag", args)?;
-            (
-                None,
-                [(d.from_x, d.from_y), (d.to_x, d.to_y)],
-                d.button.unwrap_or(ClickButton::Left).as_str().to_owned(),
-                d.modifier.unwrap_or_default(),
-            )
+        let steps = drag_steps(args);
+        let duration_ms = args.u64_or("duration_ms", 500).min(10_000);
+        let path_points = parse_drag_path(args)?;
+        let (pid, waypoints, button, modifiers) = if desktop {
+            if let Some(waypoints) = path_points {
+                if let Some(mods) = args.get("modifier").filter(|value| !value.is_null()) {
+                    let valid = mods
+                        .as_array()
+                        .is_some_and(|list| list.iter().all(Value::is_string));
+                    if !valid {
+                        return Err(invalid_pointer_arguments(
+                            "drag",
+                            "modifier must be an array of strings",
+                        ));
+                    }
+                }
+                (
+                    0,
+                    waypoints,
+                    mouse_button("drag", args)?,
+                    args.str_array("modifier"),
+                )
+            } else {
+                let drag = parse_typed_projection::<DragInput>("drag", args)?;
+                (
+                    0,
+                    vec![(drag.from_x, drag.from_y), (drag.to_x, drag.to_y)],
+                    drag.button.unwrap_or(ClickButton::Left).as_str().to_owned(),
+                    drag.modifier.unwrap_or_default(),
+                )
+            }
         } else {
             let pid = target_pid(os, args, &call)?;
-            if B::PLATFORM == Platform::Linux && window_id.is_none() {
-                return Err(ToolResult::error("window_id is required on Linux."));
+            if os.capabilities().drag_needs_window && window_id.is_none() {
+                return Err(ToolResult::error("drag requires window_id."));
             }
-            let coordinate = |name: &str| {
-                args.opt_f64(name).ok_or_else(|| {
-                    invalid_pointer_arguments(
-                        "drag",
-                        &format!("{name} is missing (from_x/from_y/to_x/to_y are all required)"),
-                    )
-                })
+            let waypoints = match path_points {
+                Some(waypoints) => waypoints,
+                None => {
+                    let coordinate = |name: &str| {
+                        args.opt_f64(name)
+                            .filter(|value| value.is_finite())
+                            .ok_or_else(|| {
+                                invalid_pointer_arguments(
+                                    "drag",
+                                    &format!(
+                                        "{name} is missing (from_x/from_y/to_x/to_y are all required, or pass path)"
+                                    ),
+                                )
+                            })
+                    };
+                    let from = (coordinate("from_x")?, coordinate("from_y")?);
+                    let to = (coordinate("to_x")?, coordinate("to_y")?);
+                    vec![from, to]
+                }
             };
-            let points = [
-                (coordinate("from_x")?, coordinate("from_y")?),
-                (coordinate("to_x")?, coordinate("to_y")?),
-            ];
             (
-                Some(pid),
-                points,
-                args.str_or("button", "left"),
+                pid,
+                waypoints,
+                mouse_button("drag", args)?,
                 args.str_array("modifier"),
             )
         };
-        let steps = drag_steps(args);
-        let duration_ms = args.u64_or("duration_ms", 500).min(10_000);
-        Ok(Self {
-            call,
-            pid,
-            window_id,
-            points,
+        let from = waypoints[0];
+        let action = Drag {
+            waypoints,
             button,
             modifiers,
             duration_ms,
             steps,
+        };
+        Ok(Self {
+            call,
+            action,
+            desktop,
+            pid,
+            window_id,
+            element: ResolvedElement::None,
+            point: Some(from),
         })
     }
 }
@@ -375,8 +515,7 @@ fn require_point(args: &Value, tool: &str, target: bool) -> Result<(), ToolResul
 }
 
 impl<B: OsBackend> Input<B, Scroll> {
-    pub(super) fn scroll(os: &B, args: &Value) -> Result<Self, ToolResult> {
-        let call = Call::parse(args);
+    pub(crate) fn scroll(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         let desktop =
             call.desktop_scope && args.get("pid").is_none() && args.get("window_id").is_none();
         if desktop {
@@ -388,7 +527,7 @@ impl<B: OsBackend> Input<B, Scroll> {
             };
             return Self::resolve(os, args, call, action, true, 0);
         }
-        if B::PLATFORM == Platform::Windows && desktop_point(args) {
+        if desktop_point(args) {
             return Err(scope_required("scroll"));
         }
         let pid = target_pid(os, args, &call)?;
@@ -410,7 +549,10 @@ impl<B: OsBackend> Input<B, Scroll> {
             false,
             pid,
         )?;
-        if B::PLATFORM == Platform::Linux && input.point.is_some() && input.index().is_some() {
+        if os.capabilities().scroll_takes_one_target
+            && input.point.is_some()
+            && input.index().is_some()
+        {
             return Err(ToolResult::error(
                 "Pass either element_token (ax) or x,y (px) to scroll, not both.",
             ));
@@ -430,6 +572,9 @@ fn amount_is_clamped_to_the_advertised_range() {
     assert_eq!(clamp_amount(0), AMOUNT_MIN as usize);
     assert_eq!(clamp_amount(3), 3);
 }
+
+/// The longest wait for a focus click to take effect before keys follow it.
+pub const FOCUS_CLICK_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
 
 /// A keyboard tool's preliminary click uses the same snapshot, session,
 /// coordinate transform and structured refusals as a standalone click.
@@ -462,122 +607,111 @@ impl FocusClick<'_> {
         call
     }
 
-    pub async fn send<B: OsBackend>(&self, os: &B, foreground: bool) -> Result<(), ToolResult> {
+    pub async fn send<B: Clicks>(&self, os: &B, foreground: bool) -> Result<(), Refusal> {
         let call = self.call(foreground);
         os.admit_pid(self.pid, call.prompt)?;
-        let focus_only = B::PLATFORM == Platform::Macos && !foreground;
-        let result = os
-            .click(Input {
-                call,
-                action: Click {
-                    button: "left".into(),
-                    count: 1,
-                    modifiers: Vec::new(),
-                    action: if focus_only { "focus" } else { "press" }.into(),
-                    debug_image_out: None,
-                    recorded: None,
-                },
-                desktop: false,
-                pid: self.pid,
-                window_id: self.window_id,
-                element: ResolvedElement::None,
-                point: Some(self.point),
-            })
-            .await;
-        if result.is_error == Some(true) {
-            return Err(result);
-        }
-        // The protected Win32 and Linux routes queue focus asynchronously.
-        // macOS confirms the focused element before continuing.
-        if B::PLATFORM != Platform::Macos && !crate::desktop_state::DesktopMode::foreground() {
-            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let focus_only = os.capabilities().focus_without_press && !foreground;
+        let click = Input {
+            call,
+            action: Click {
+                button: "left".into(),
+                count: 1,
+                modifiers: Vec::new(),
+                action: if focus_only { "focus" } else { "press" }.into(),
+                debug_image_out: None,
+                recorded: None,
+            },
+            desktop: false,
+            pid: self.pid,
+            window_id: self.window_id,
+            element: ResolvedElement::None,
+            point: Some(self.point),
+        };
+        crate::engine::act::click(os, click).await?;
+        if !crate::desktop_state::DesktopMode::foreground() {
+            os.settle_focus_click(self.window_id, foreground).await;
         }
         Ok(())
     }
 }
 
-/// Hover has its own validation and never reaches button dispatch.
+/// A pointer move without a button press. Without a window it moves only the
+/// drawn cursor.
 pub struct Hover {
-    pub call: Call,
-    pub point: (f64, f64),
-    pub desktop: bool,
     pub dwell_ms: Option<u64>,
-    pub window: Option<crate::desktop_state::Window>,
 }
 
-impl Hover {
-    fn parse(args: &Value, platform: Platform) -> Result<Self, ToolResult> {
-        let point = crate::tool_args::hover_point(args)?;
-        let call = Call::parse(args);
-        let desktop = call.desktop_scope;
-        let window = if !desktop && args.get("window_id").is_some() {
-            let pid = args.require_u32("pid")?;
-            let id = args.require_u64("window_id")?;
-            if platform == Platform::Macos && (pid > i32::MAX as u32 || id > u32::MAX as u64) {
-                return Err(ToolResult::error(
-                    "hover: pid or window_id out of range for macOS",
-                ));
-            }
-            Some(crate::desktop_state::Window { pid, id })
-        } else {
-            None
-        };
-        let macos_foreground_window =
-            platform == Platform::Macos && window.is_some() && call.delivery.is_foreground();
-        if !desktop && !macos_foreground_window && !crate::desktop_state::Dispatch::draw_cursor() {
-            return Err(ToolResult::error("Enable the agent cursor for this session to move its overlay, or choose desktop scope to move the real pointer."));
+impl<B: OsBackend> Input<B, Hover> {
+    pub(crate) fn hover(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
+        let capabilities = os.capabilities();
+        let (_, point, window) = hover_target(args, &capabilities)?;
+        let (pid, window_id) = window.unzip();
+        if let Some(pid) = pid {
+            os.admit_pid(pid, call.prompt)?;
         }
         Ok(Self {
+            action: Hover {
+                dwell_ms: args.opt_u64("dwell_ms"),
+            },
+            desktop: call.desktop_scope,
             call,
-            point,
-            desktop,
-            dwell_ms: args.opt_u64("dwell_ms"),
-            window,
+            pid: pid.unwrap_or_default(),
+            window_id,
+            element: ResolvedElement::None,
+            point: Some(point),
         })
     }
 }
 
+type HoverTarget = (Call, (f64, f64), Option<(u32, u64)>);
+
+fn hover_target(args: &Value, os: &OsCapabilities) -> Result<HoverTarget, ToolResult> {
+    let point = crate::tool_args::hover_point(args)?;
+    let call = Call::parse(args);
+    let window = if !call.desktop_scope && args.get("window_id").is_some() {
+        let window = (args.require_u32("pid")?, args.require_u64("window_id")?);
+        if !os.addresses(window.0, window.1) {
+            return Err(ToolResult::error(
+                "hover: pid or window_id is out of range.",
+            ));
+        }
+        Some(window)
+    } else {
+        None
+    };
+    let real_pointer = os.foreground_hover && window.is_some() && call.delivery.is_foreground();
+    if !call.desktop_scope && !real_pointer && !crate::desktop_state::Dispatch::draw_cursor() {
+        return Err(ToolResult::error("Enable the agent cursor for this session to move its overlay, or choose desktop scope to move the real pointer."));
+    }
+    Ok((call, point, window))
+}
+
 #[test]
 fn real_pointer_control_requires_explicit_desktop_scope() {
-    for platform in [Platform::Macos, Platform::Linux, Platform::Windows] {
-        for scope in [None, Some("window"), Some("desktop")] {
-            let hover = Hover::parse(&json!({"x":0,"y":1,"scope":scope}), platform).unwrap();
-            assert_eq!(hover.desktop, scope == Some("desktop"));
-        }
-        assert!(Hover::parse(&json!({"x":3,"y":5,"pid":9}), platform).is_err());
+    let os = OsCapabilities::LINUX;
+    for scope in [None, Some("window"), Some("desktop")] {
+        let (call, ..) = hover_target(&json!({"x":0,"y":1,"scope":scope}), &os).unwrap();
+        assert_eq!(call.desktop_scope, scope == Some("desktop"));
     }
+    assert!(hover_target(&json!({"x":3,"y":5,"pid":9}), &os).is_err());
 }
 
 #[tokio::test]
-async fn macos_foreground_window_hover_parses_without_agent_cursor() {
+async fn a_foreground_hover_needs_no_agent_cursor_where_the_os_moves_the_pointer() {
     use crate::desktop_state::DesktopMode;
+    let real = OsCapabilities::MACOS;
     DesktopMode::Foreground
         .scope(async {
-            let ok = Hover::parse(
-                &json!({"x": 4, "y": 5, "pid": 1, "window_id": 2, "delivery_mode": "foreground"}),
-                Platform::Macos,
-            )
-            .expect("macOS foreground window hover moves the real pointer");
-            assert!(!ok.desktop);
-            assert!(ok.window.is_some());
-            assert!(ok.call.delivery.is_foreground());
-
-            assert!(Hover::parse(
-                &json!({"x": 4, "y": 5, "delivery_mode": "foreground"}),
-                Platform::Macos,
-            )
-            .is_err());
-            assert!(
-                Hover::parse(&json!({"x": 4, "y": 5, "pid": 1, "window_id": 2}), Platform::Macos)
-                    .is_err()
-            );
-            for other in [Platform::Linux, Platform::Windows] {
-                assert!(Hover::parse(
-                    &json!({"x": 4, "y": 5, "pid": 1, "window_id": 2, "delivery_mode": "foreground"}),
-                    other,
-                )
-                .is_err());
-            }
+            let window = json!({"x": 4, "y": 5, "pid": 1, "window_id": 2});
+            let mut front = window.clone();
+            front["delivery_mode"] = json!("foreground");
+            let (call, _, aimed) = hover_target(&front, &real).unwrap();
+            assert_eq!(aimed, Some((1, 2)));
+            assert!(call.delivery.is_foreground());
+            let bare = json!({"x": 4, "y": 5, "delivery_mode": "foreground"});
+            assert!(hover_target(&bare, &real).is_err());
+            assert!(hover_target(&window, &real).is_err());
+            assert!(hover_target(&front, &OsCapabilities::LINUX).is_err());
         })
         .await;
 }
@@ -594,34 +728,40 @@ pub struct Click {
     pub recorded: Option<Arc<crate::recording::DispatchClick>>,
 }
 
-pub(super) enum Pointer<B: OsBackend> {
-    Hover(Hover),
-    Click(Input<B, Click>),
-}
-
-impl<B: OsBackend> Pointer<B> {
-    pub(super) async fn deliver(
-        self,
-        os: &B,
-        recorded: Option<Arc<crate::recording::DispatchClick>>,
-    ) -> ToolResult {
-        match self {
-            Self::Click(mut input) => {
-                input.action.recorded = recorded;
-                os.click(input).await
-            }
-            Self::Hover(hover) => os.hover(hover).await,
+impl<B: OsBackend> Input<B, Click> {
+    /// Recording precedes admission. Use the named image's own transform even
+    /// if a newer screenshot has since replaced the window's default scale.
+    pub(super) fn recording_point(&self, os: &B) -> Option<(f64, f64)> {
+        use crate::capture_runtime::CaptureTarget;
+        let (x, y) = self.point?;
+        if let Some(id) = &self.call.capture_id {
+            let captures = os.captures()?;
+            let binding = captures.session_binding(self.call.session()).ok()?;
+            let capture = captures
+                .read_for_perception(id.parse().ok()?, &binding)
+                .ok()?;
+            let target = if self.desktop {
+                CaptureTarget::PrimaryDesktop
+            } else {
+                CaptureTarget::Window {
+                    pid: self.pid,
+                    window_id: self.window_id?,
+                }
+            };
+            return (capture.target() == &target)
+                .then(|| capture.screenshot_to_action().apply(x, y));
         }
+        if self.desktop || self.call.desktop_frame {
+            return Some((x, y));
+        }
+        let scale = os
+            .snapshots()
+            .screenshot_scale(self.pid as i32, self.window_id, &self.call)
+            .ok()?;
+        Some((x * scale, y * scale))
     }
 
-    pub(super) fn parse(os: &B, args: &Value) -> Result<Self, ToolResult> {
-        if args["button"] == "none" {
-            return Hover::parse(args, B::PLATFORM).map(Self::Hover);
-        }
-        if args.get("dwell_ms").is_some() {
-            return Err(ToolResult::error("dwell_ms requires button=none"));
-        }
-        let call = Call::parse(args);
+    pub(crate) fn click(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         let invalid = |msg: &str| {
             ToolResult::error(msg.to_owned()).with_structured(json!({"code":"invalid_arguments"}))
         };
@@ -633,7 +773,7 @@ impl<B: OsBackend> Pointer<B> {
         let desktop = desktop_point(args);
         let (pid, button, count) = if desktop {
             if !call.desktop_scope {
-                if B::PLATFORM == Platform::Macos {
+                if os.capabilities().click_names_display {
                     return Err(ToolResult::error("click requires a window target for window pixels. For screen pixels from \
                         get_desktop_state, pass a desktop target with display_id=\"primary\".")
                         .with_structured(json!({"code":"desktop_scope_disabled","scope":args.str_or("scope","window"),"suggestion":"pass target={\"kind\":\"desktop\",\"display_id\":\"primary\"}"})));
@@ -656,19 +796,10 @@ impl<B: OsBackend> Pointer<B> {
             )
         } else {
             let pid = target_pid(os, args, &call)?;
-            let mut button = args.str_or("button", "left").to_lowercase();
-            if button.is_empty() {
-                button = "left".into();
-            }
-            if !matches!(button.as_str(), "left" | "middle" | "right") {
-                return Err(ToolResult::error(format!(
-                    "click: unknown button \"{button}\" — expected one of left, right, middle."
-                )));
-            }
-            (pid, button, args.u64_or("count", 1))
+            (pid, mouse_button("click", args)?, args.u64_or("count", 1))
         };
         let action = args.str_or("action", "press");
-        if B::PLATFORM == Platform::Macos
+        if os.capabilities().strict_click_count
             && !desktop
             && (!(1..=3).contains(&count) || count > 1 && (button != "left" || action != "press"))
         {
@@ -691,7 +822,7 @@ impl<B: OsBackend> Pointer<B> {
                 "click.capture_id is valid only for the pixel x,y path, not element actions.",
             ));
         }
-        Ok(Self::Click(input))
+        Ok(input)
     }
 }
 
@@ -719,7 +850,7 @@ fn a_click_needs_an_element_or_a_whole_point() {
 #[test]
 fn click_trains_stop_at_the_advertised_triple_click() {
     let count = &super::Operation::Click
-        .definition(Platform::Linux)
+        .definition(cua_driver_contract::Platform::Linux)
         .input_schema["properties"]["count"];
     assert_eq!(
         (count["minimum"].as_u64(), count["maximum"].as_u64()),

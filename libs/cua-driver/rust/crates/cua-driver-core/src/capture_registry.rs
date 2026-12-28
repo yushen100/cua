@@ -1153,6 +1153,41 @@ impl CaptureService {
         })
     }
 
+    /// Register `png`, an image `encoded` pixels large of a `native` action
+    /// frame, and return the id a later action names it by. The resizer rounds
+    /// each side on its own, so the axes scale independently: a rounded height
+    /// must not skew x.
+    pub fn register(
+        &self,
+        session: Option<&str>,
+        target: CaptureTarget,
+        png: Vec<u8>,
+        encoded: (u32, u32),
+        native: (u32, u32),
+    ) -> Result<String, CaptureStoreError> {
+        let binding = self.session_binding(session)?;
+        let encoded_dimensions = EncodedScreenshotDimensions::new(encoded.0, encoded.1)?;
+        let native_action_dimensions = NativeActionDimensions::new(native.0, native.1)?;
+        let scale = |native: u32, encoded: u32| f64::from(native) / f64::from(encoded);
+        let id = self.publish(CapturePublication {
+            png_bytes: png,
+            target,
+            encoded_dimensions,
+            native_action_dimensions,
+            screenshot_to_action: ScreenshotToActionTransform::new(
+                scale(native.0, encoded.0),
+                0.0,
+                0.0,
+                scale(native.1, encoded.1),
+                0.0,
+                0.0,
+            )?,
+            session_id: binding.session_id().into(),
+            session_generation: binding.session_generation(),
+        })?;
+        Ok(id.to_string())
+    }
+
     pub fn parse_capture_id(&self, value: &str) -> Result<CaptureId, CaptureIdParseError> {
         value.parse()
     }
@@ -1195,13 +1230,21 @@ impl CaptureService {
     /// recording evidence) for calls that cannot dispatch. The refusals it
     /// reports are monotonic: an unknown, expired, or superseded capture never
     /// becomes admissible again.
-    pub fn predict_action_refusal(&self, args: &serde_json::Value) -> Option<&'static str> {
+    #[cfg(test)]
+    fn predict_action_refusal(&self, args: &serde_json::Value) -> Option<&'static str> {
+        self.predict_for_session(args, args["session"].as_str())
+    }
+    pub(crate) fn predict_for_session(
+        &self,
+        args: &serde_json::Value,
+        session: Option<&str>,
+    ) -> Option<&'static str> {
         let capture_id = args.get("capture_id")?.as_str()?;
         let id = match capture_id.parse::<CaptureId>() {
             Ok(id) => id,
             Err(error) => return Some(error.wire_code()),
         };
-        let Ok(binding) = self.session_binding(args["_session_id"].as_str()) else {
+        let Ok(binding) = self.session_binding(session) else {
             return Some("capture_binding_failed");
         };
         self.registry
@@ -1771,6 +1814,28 @@ mod tests {
         );
     }
 
+    /// The resizer rounds a 5x3 window to 3x2, so x and y scale differently.
+    #[test]
+    fn a_registered_image_keeps_its_bytes_and_scales_each_axis_by_itself() {
+        let service = CaptureService::default();
+        let target = CaptureTarget::Window {
+            pid: 8,
+            window_id: 13,
+        };
+        let bytes = png(3, 2, 0x33);
+        let id = service.register(Some("axes"), target, bytes.clone(), (3, 2), (5, 3));
+        let id = service.parse_capture_id(&id.unwrap()).unwrap();
+        let binding = service.session_binding(Some("axes")).unwrap();
+        let capture = service.read_for_perception(id, &binding).unwrap();
+        assert_eq!(capture.png_bytes().as_ref(), bytes);
+        let point = capture.screenshot_to_action().apply(1.0, 1.0);
+        assert_eq!(point, (5.0 / 3.0, 1.5));
+        // No session, no action to come.
+        let anonymous =
+            service.register(None, CaptureTarget::PrimaryDesktop, bytes, (3, 2), (3, 2));
+        assert_eq!(anonymous, Err(CaptureStoreError::InvalidBinding));
+    }
+
     #[test]
     fn transform_composition_preserves_continuous_coordinates() {
         let image_to_native =
@@ -2138,7 +2203,7 @@ mod tests {
         assert_eq!(
             service.predict_action_refusal(&serde_json::json!({
                 "capture_id": id.to_string(),
-                "_session_id": "session-a",
+                "session": "session-a",
             })),
             None
         );
@@ -2550,10 +2615,8 @@ mod tests {
     fn refusal_prediction_matches_admission_without_consuming_the_capture() {
         let clock = Arc::new(ManualClock::default());
         let service = CaptureService::with_clock(config(4, 10_000), clock.clone()).unwrap();
-        let args = serde_json::json!({"_session_id": "predict"});
-        let binding = service
-            .session_binding(args["_session_id"].as_str())
-            .unwrap();
+        let args = serde_json::json!({"session": "predict"});
+        let binding = service.session_binding(args["session"].as_str()).unwrap();
         let publish = || {
             service
                 .publish(CapturePublication {
@@ -2570,7 +2633,7 @@ mod tests {
         let with_capture = |id: &str, session: Option<&str>| {
             let mut value = serde_json::json!({"capture_id": id, "x": 0, "y": 0});
             if let Some(session) = session {
-                value["_session_id"] = serde_json::json!(session);
+                value["session"] = serde_json::json!(session);
             }
             value
         };

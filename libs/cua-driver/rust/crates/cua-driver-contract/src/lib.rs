@@ -46,19 +46,16 @@ fn drop_schemars_numeric_format(schema: &mut Schema) {
     }
 }
 
-pub use cursor::CursorEffectSetting;
 pub use cursor::{
-    classify_cursor_semantics, CursorAction, CursorDelivery, CursorMotionEffects,
-    CursorMotionEffectsOutput, CursorMotionStyle, CursorMotionTiming, CursorPlayback,
-    CursorReducedMotion, CursorSemantics, CursorTarget, CursorThemeSelection,
+    classify_cursor_semantics, CursorAction, CursorDelivery, CursorSemantics, CursorTarget,
 };
 pub use inputs::{
     ActionTarget, ClickButton, ClickInput, ClickPosition, ClipboardReadInput, ClipboardWriteInput,
-    CursorBadgeSelection, CursorMotionSelection, DesktopMetadata, DragInput, EndSessionInput,
-    GetAgentCursorStateInput, GetDesktopStateInput, GetSessionInput, InputDeliveryMode,
-    InvokeMenuInput, LegacyClickInput, ListSessionsInput, PressKeyInput, ScrollBy, ScrollDirection,
-    ScrollInput, SetAgentCursorInput, SetWindowFrameInput, StartSessionInput, ToolInput,
-    TypeTextInput, MULTI_CALL_SESSION_DESCRIPTION,
+    CursorBadgeSelection, DesktopMetadata, DragInput, EndSessionInput, GetAgentCursorStateInput,
+    GetDesktopStateInput, GetSessionInput, HoverInput, InputDeliveryMode, InvokeMenuInput,
+    LegacyClickInput, ListSessionsInput, PressKeyInput, ScrollBy, ScrollDirection, ScrollInput,
+    SetAgentCursorInput, SetWindowFrameInput, StartSessionInput, ToolInput, TypeTextInput,
+    MULTI_CALL_SESSION_DESCRIPTION,
 };
 pub use outputs::{
     advertised_output_schema, conforming_error_envelope, is_refusal_envelope,
@@ -66,11 +63,11 @@ pub use outputs::{
     ActionError, ActionEscalation, ActionEscalationReason, ActionEscalationTarget, ActionEvidence,
     ActionEvidenceKind, ActionNextCall, ActionResult, ActionResultValidationError, ActionRoute,
     AgentOverlayCapture, AgentOverlayCaptureStatus, ClipboardReadOutput, ClipboardWriteOutput,
-    CursorBadgeOutput, CursorMotionOutput, CursorPointOutput, CursorPositionOutput,
-    CursorThemeOutput, CursorVisualOutput, DesktopStateOutput, EndSessionOutput,
-    GetAgentCursorStateOutput, ListSessionsOutput, ScreenSizeOutput, SessionClientKindOutput,
-    SessionLifecycleState, SessionOutput, SessionStateOutput, SessionTransportOutput,
-    SetAgentCursorOutput, StartSessionOutput, ToolOutput, TOOL_INVOCATION_FAILED_CODE,
+    CursorBadgeOutput, CursorPointOutput, CursorPositionOutput, DesktopStateOutput,
+    EndSessionOutput, GetAgentCursorStateOutput, ListSessionsOutput, ScreenSizeOutput,
+    SessionClientKindOutput, SessionLifecycleState, SessionOutput, SessionStateOutput,
+    SessionTransportOutput, SetAgentCursorOutput, StartSessionOutput, ToolOutput,
+    TOOL_INVOCATION_FAILED_CODE,
 };
 pub use visual::{
     ParseVisualRegionsInput, ParseVisualRegionsOptions, ParseVisualRegionsOutput,
@@ -87,7 +84,7 @@ pub const TOOLS_LIST_SCHEMA_VERSION: &str = "1";
 pub const CAPABILITY_VERSION: &str = "1";
 
 /// Shape version for the checked-in generated client contract.
-pub const CONTRACT_VERSION: &str = "0.11.0";
+pub const CONTRACT_VERSION: &str = "0.12.0";
 
 /// Legacy version negotiated by `initialize.params.protocolVersion` and served
 /// by the loopback HTTP compatibility endpoint. Modern stdio discovery and
@@ -100,6 +97,7 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 /// runtime validation, SDK normalization, and the execution seam cannot drift.
 pub const ACTION_RESULT_TOOLS: &[&str] = &[
     "click",
+    "hover",
     "scroll",
     "drag",
     "parallel_mouse_drag",
@@ -119,6 +117,7 @@ pub fn remote_tool(name: &str) -> bool {
             | "list_windows"
             | "get_window_state"
             | "click"
+            | "hover"
             | "scroll"
             | "drag"
             | "type_text"
@@ -526,6 +525,7 @@ mod tests {
             "clipboard_write",
             "drag",
             "get_desktop_state",
+            "hover",
             "invoke_menu",
             "press_key",
             "scroll",
@@ -577,6 +577,7 @@ mod tests {
             "click",
             "drag",
             "get_desktop_state",
+            "hover",
             "invoke_menu",
             "press_key",
             "scroll",
@@ -700,7 +701,7 @@ mod tests {
     #[test]
     fn desktop_action_contracts_share_the_strict_action_result() {
         let expected = ActionResult::output_schema();
-        for name in ["click", "drag", "press_key", "scroll", "type_text"] {
+        for name in ["click", "drag", "hover", "press_key", "scroll", "type_text"] {
             let contract = tool_contract(name).expect("desktop action contract");
             assert_eq!(
                 contract.success_output_schema,

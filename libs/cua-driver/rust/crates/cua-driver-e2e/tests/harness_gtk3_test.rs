@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use cua_driver_testkit::e2e::{
     execute_case, native_background_case, native_foreground_case, native_readonly_case,
-    recording_evidence, CaseSpec, Delivery, DisplayServer, DriverRoute, Evidence, Observation,
-    OracleKind, RefusalCode, Targeting,
+    recording_evidence, wayland_input_route, CaseSpec, Delivery, DisplayServer, DriverRoute,
+    Evidence, Observation, OracleKind, RefusalCode, Targeting,
 };
 use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::run_with_background_oracles;
@@ -328,8 +328,9 @@ fn harness_gtk3_rejects_exited_target_and_recovers_with_fresh_app() {
             "exited target unexpectedly snapshot: {}",
             stale.text()
         );
-        assert!(
-            stale.text().contains("stale or no longer running"),
+        assert_eq!(
+            stale.structured()["code"],
+            "window_not_found",
             "unexpected stale-target error: {}",
             stale.text()
         );
@@ -411,7 +412,7 @@ fn harness_gtk3_modified_click_preserves_selection() {
             "gtk3",
             "modified_click_selection",
             Targeting::Ax,
-            DriverRoute::LinuxWaylandVirtualPointer,
+            wayland_input_route(),
         )
         .expecting_refusal(vec![RefusalCode::BackgroundUnavailable])
     } else {
@@ -451,10 +452,9 @@ fn harness_gtk3_modified_click_preserves_selection() {
                 "native Wayland unexpectedly accepted a modified pointer click: {}",
                 add_beta.text()
             );
-            assert!(
-                add_beta
-                    .text()
-                    .contains("modified element clicks are unavailable on native Wayland"),
+            assert_eq!(
+                add_beta.structured()["reason"],
+                "modified_pointer_unavailable",
                 "native Wayland returned the wrong refusal: {}",
                 add_beta.text()
             );
@@ -679,9 +679,9 @@ fn harness_gtk3_foreground_click_respects_overlay_stacking() {
                 );
                 assert!(
                     refused.text().contains("btn-overlay-banner")
-                        && refused.text().contains("No click was sent")
-                        && !refused.text().contains("click by pixel")
-                        && !refused.text().contains("Use pixel x,y"),
+                        && refused.structured()["effect"] == "refused"
+                        && refused.structured().get("escalation").is_none()
+                        && !refused.text().contains("by pixel"),
                     "the refusal must identify the obstruction without suggesting a bypass: {}",
                     refused.text()
                 );
@@ -1462,10 +1462,8 @@ fn run_catalog_row(row: CatalogRow) {
             DriverRoute::LinuxAtSpiAction
         } else if row.delivery == Delivery::Background && hyprland_agent_seats() {
             DriverRoute::LinuxHyprlandIsolatedInput
-        } else if std::env::var_os("CUA_INJECT_SOCKET").is_some() {
-            DriverRoute::LinuxCuaCompositorInject
         } else {
-            DriverRoute::LinuxWaylandVirtualPointer
+            wayland_input_route()
         }
     } else {
         row.route
@@ -1566,17 +1564,15 @@ fn harness_gtk3_no_windows_names_the_bridge_only_on_wayland() {
                 "get_window_state",
                 serde_json::json!({"pid": pid as i64, "include_screenshot": false}),
             );
-            let advice = format!("No windows found for pid {pid}. Provide window_id.");
             assert!(state.is_error(), "expected an error: {}", state.text());
-            assert!(state.text().starts_with(&advice), "{}", state.text());
+            assert_eq!(state.structured()["code"], "window_not_found");
 
             let listed = driver.call("list_windows", serde_json::json!({"pid": pid as i64}));
             let refused = driver.call(
                 "press_key",
                 serde_json::json!({"pid": pid as i64, "key": "a"}),
             );
-            let refusal = format!("No eligible top-level windows found for pid {pid}.");
-            assert!(refused.text().starts_with(&refusal), "{}", refused.text());
+            assert_eq!(refused.structured()["code"], "window_not_found");
             for response in [&state, &listed, &refused] {
                 assert_eq!(
                     response.text().contains("atspi_bridge_disabled"),

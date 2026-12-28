@@ -150,6 +150,20 @@ pub struct JobSpec {
     /// name it has none for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<String>,
+    /// The account this host is shared with that delivered it (empty: the
+    /// host's owner). The host sets it from the caller it verified
+    /// ([`crate::NodeJobs::run_batch_shared`]): it is never on the wire.
+    #[serde(skip)]
+    pub shared_with: String,
+}
+
+/// Longest job id, run id and scheduler name.
+pub const MAX_ID: usize = 200;
+
+/// Why `id` is no job id, if it is not.
+pub fn bad_id(id: &str) -> Option<String> {
+    (id.trim().is_empty() || id.len() > MAX_ID || id.contains(char::is_control))
+        .then(|| format!("a job needs an id of 1 to {MAX_ID} characters"))
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -385,6 +399,7 @@ impl JobSpec {
             accelerator: normalize_accelerator(&p.accelerator).unwrap_or_default(),
             retries: 0,
             services: p.services.clone(),
+            shared_with: String::new(),
         }
     }
 
@@ -416,8 +431,8 @@ impl JobSpec {
 
     /// Why this spec cannot run, if it cannot.
     pub fn invalid(&self) -> Option<String> {
-        if self.job_id.trim().is_empty() || self.job_id.len() > 200 {
-            return Some("a job needs an id of 1 to 200 characters".into());
+        if let Some(why) = bad_id(&self.job_id) {
+            return Some(why);
         }
         if self.attempt == 0 {
             return Some("attempts count from 1".into());
@@ -434,17 +449,82 @@ impl JobSpec {
         if self.kind == KIND_PROCESS {
             return Some(process_refused());
         }
-        if self.run_id.len() > 200 {
-            return Some("a run id is at most 200 characters".into());
+        if self.run_id.len() > MAX_ID || self.run_id.contains(char::is_control) {
+            return Some(format!("a run id is at most {MAX_ID} characters"));
         }
         None
     }
+}
+
+/// Why this host does not run `job` for an account it is shared with, if it
+/// does not: what the job asks for would act as the host's owner. Nothing
+/// for the owner's own jobs.
+pub fn shared_refusal(job: &JobSpec) -> Option<String> {
+    if job.shared_with.is_empty() {
+        return None;
+    }
+    if JobKind::parse(&job.kind) == Ok(JobKind::Machine) {
+        return Some(
+            "only this computer's owner can run jobs in its own Space (use kind container or vm)"
+                .into(),
+        );
+    }
+    if !job.services.is_empty() {
+        return Some(format!(
+            "this computer's job services act for its owner, so only the owner's jobs get them \
+             (asked for {})",
+            job.services.join(", ")
+        ));
+    }
+    if crate::peers::GangPeers::of(job).is_some_and(|g| g.peers.len() > 1) {
+        return Some(
+            "a gang's members reach each other over this computer's mesh, which is its owner's: \
+             only the owner can run one here"
+                .into(),
+        );
+    }
+    None
 }
 
 /// `auto` (any case) and blank are the empty word.
 pub fn normalize_auto(s: &str) -> String {
     let t = s.trim().to_ascii_lowercase();
     if t == "auto" { String::new() } else { t }
+}
+
+/// What a job runs in, read from its `kind` word. The one reader of that word:
+/// what checks a job (the daemon that lets a Space submit it) and what places
+/// and runs it (the coordinator, the host) see the same kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum JobKind {
+    /// Not said: the host picks (its own Space when it is dedicated).
+    Auto,
+    /// A container Space.
+    Container,
+    /// A VM Space.
+    Vm,
+    /// A container image with its own kernel.
+    MicroVm,
+    /// A dedicated host's own Space ([`KIND_MACHINE`]).
+    Machine,
+}
+
+impl JobKind {
+    /// Reads a kind as [`normalize_auto`] spells it (any case, blanks around
+    /// it; empty is `auto`). A word that is no kind is an error.
+    pub fn parse(kind: &str) -> Result<Self, String> {
+        match normalize_auto(kind).as_str() {
+            "" => Ok(Self::Auto),
+            "container" => Ok(Self::Container),
+            "vm" => Ok(Self::Vm),
+            "microvm" => Ok(Self::MicroVm),
+            KIND_MACHINE => Ok(Self::Machine),
+            KIND_PROCESS => Err(process_refused()),
+            other => Err(format!(
+                "kind {other:?}: use container, vm, microvm or machine (or leave it out)"
+            )),
+        }
+    }
 }
 
 /// The name of the Space a job attempt runs in: unique per job and
@@ -470,6 +550,31 @@ pub const ENV_TREE_DEPTH: &str = "CUA_TREE_DEPTH";
 /// The submitter's network settings (JSON), for a host that does not hold
 /// the parent's record: the job's Space is no more open than this.
 pub const ENV_PARENT_NETWORK: &str = "CUA_PARENT_NETWORK";
+
+/// Who submitted a run from inside a Space: the submitting computer's own id
+/// and the root of the Space's tree, set by its daemon over anything the Space
+/// said. A coordinator lets nobody else add to that run, and lets a submit that
+/// carries it attach only to a run that carries the same.
+pub const ENV_RUN_SUBMITTER: &str = "CUA_RUN_SUBMITTER";
+
+/// Whether a job with environment `env` was submitted from inside a Space
+/// ([`ENV_PARENT_SPACE`], [`ENV_RUN_SUBMITTER`], [`ENV_PARENT_NETWORK`]: a
+/// daemon sets all three, any one is enough). Such a job stays on the owner's
+/// own machines: a cloud spends the owner's money outside the tree's budget
+/// and holds none of the Space's network rules.
+pub fn from_space(env: &std::collections::BTreeMap<String, String>) -> bool {
+    [ENV_PARENT_SPACE, ENV_RUN_SUBMITTER, ENV_PARENT_NETWORK]
+        .iter()
+        .any(|k| env.get(*k).is_some_and(|v| !v.trim().is_empty()))
+}
+
+/// Why a job from a Space ([`from_space`]) does not run on `place`.
+pub fn cloud_refused(place: &str) -> String {
+    format!(
+        "{place} is cloud capacity, and a run started inside a Space stays on the owner's own \
+         machines (ask the owner to start it outside the Space)"
+    )
+}
 
 /// A short name for the job, shown in place of any id: what the agent called its app, cut to a
 /// pet-name shape by [`sanitize_job_name`], else one made from the run ([`pet_name`]).
@@ -662,6 +767,31 @@ mod tests {
     }
 
     #[test]
+    fn a_kind_is_read_one_way_whatever_its_case_and_blanks() {
+        for (word, kind) in [
+            ("", JobKind::Auto),
+            ("  ", JobKind::Auto),
+            ("AUTO", JobKind::Auto),
+            ("Container", JobKind::Container),
+            (" vm\n", JobKind::Vm),
+            ("MicroVM", JobKind::MicroVm),
+            ("machine", JobKind::Machine),
+            ("Machine", JobKind::Machine),
+            ("\tMACHINE ", JobKind::Machine),
+        ] {
+            assert_eq!(JobKind::parse(word), Ok(kind), "{word:?}");
+            // What reaches a host is read the same.
+            let wire = JobSpec::from_pb(&pb::HostJobSpec {
+                kind: word.into(),
+                ..Default::default()
+            });
+            assert_eq!(JobKind::parse(&wire.kind), Ok(kind), "{word:?}");
+        }
+        assert_eq!(JobKind::parse("Process"), Err(process_refused()));
+        assert!(JobKind::parse("mach1ne").is_err());
+    }
+
+    #[test]
     fn bundles_are_small_and_process_is_refused() {
         let s = JobSpec {
             job_id: "j".into(),
@@ -747,5 +877,35 @@ mod tests {
         assert_eq!(n, job_display_name(Some("p-train-1a2b3c4d"), "p-1a2b3c4d"));
         assert!(n.contains('-') && !n.starts_with("p-"), "{n}");
         assert_eq!(job_display_name(Some("logo-grower"), "x"), "logo-grower");
+    }
+
+    #[test]
+    fn another_accounts_job_gets_nothing_that_is_the_owners() {
+        let owners = |edit: &dyn Fn(&mut JobSpec)| {
+            let mut j = JobSpec::default();
+            edit(&mut j);
+            j
+        };
+        let machine = owners(&|j| j.kind = " Machine ".into());
+        let service = owners(&|j| j.services = vec!["compat:x".into()]);
+        for mut j in [machine, service] {
+            assert_eq!(shared_refusal(&j), None, "the owner's own");
+            j.shared_with = "bob".into();
+            assert!(shared_refusal(&j).is_some(), "{j:?}");
+        }
+        let plain = owners(&|j| j.shared_with = "bob".into());
+        assert_eq!(shared_refusal(&plain), None);
+        // Whose a job is never comes from, or goes to, the wire.
+        assert_eq!(JobSpec::from_pb(&plain.to_pb()).shared_with, "");
+        assert!(!serde_json::to_string(&plain).unwrap().contains("bob"));
+    }
+
+    #[test]
+    fn ids_are_bounded_and_printable() {
+        assert_eq!(bad_id("p-1"), None);
+        assert_eq!(bad_id(&"x".repeat(MAX_ID)), None);
+        for id in ["", "  ", "a\nb", "a\0b", &"x".repeat(MAX_ID + 1)] {
+            assert!(bad_id(id).is_some(), "{id:?}");
+        }
     }
 }

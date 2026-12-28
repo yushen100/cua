@@ -19,6 +19,8 @@ from typing import Any
 
 from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server, query
 
+from ..downloads import check_install_script, download_block, pinned_download
+from ..schema import PinnedDownload, app_id_of
 from .sandbox_tools import make_sandbox_tools
 
 logger = logging.getLogger(__name__)
@@ -389,6 +391,7 @@ def _make_submit_tool(
     sandbox_registry: dict[str, Any] | None = None,
     target_os: str = "linux",
     strict_install_verify: bool = True,
+    pin: PinnedDownload | None = None,
 ):
     """MCP tool that verifies the screenshot before accepting the submission."""
     from claude_agent_sdk import tool
@@ -525,6 +528,11 @@ def _make_submit_tool(
         # a clean sandbox. Catches cases where the agent debugged interactively
         # under a different filename then submitted a subtly different text.
         install_script = result.get("install_script", "")
+        if pin:
+            try:
+                check_install_script(install_script, pin, target_os)
+            except ValueError as e:
+                failures.append(f"install_script PINNED DOWNLOAD: {e}")
         # Static lints — cheap, always run, catch error-masking & missing
         # fail-fast pragmas before we burn a fresh sandbox on a broken script.
         if install_script and target_os != "windows":
@@ -671,6 +679,14 @@ def _make_submit_tool(
     return submit_result
 
 
+def _path_inside(apps_dir: Path, *parts: str) -> Path:
+    """``apps_dir`` joined with ``parts``; ``ValueError`` if that leads outside, also by symlink."""
+    path = apps_dir.joinpath(*parts)
+    if not path.resolve().is_relative_to(apps_dir.resolve()):
+        raise ValueError(f"{path} is outside {apps_dir}")
+    return path
+
+
 async def create_app_installer(
     app_entry: dict,
     target_os: str,
@@ -682,20 +698,23 @@ async def create_app_installer(
     """Run a creator agent for one app x OS pair.
 
     Returns the result dict, or None on failure. Always cleans up sandboxes.
+    Raises ValueError, before anything is written, if the app ID is not a slug,
+    its directory is outside ``apps_dir`` or its download_hash is not usable.
     """
     app_name = app_entry.get("name", "unknown")
-    app_id = app_entry.get("id", app_name.lower().replace(" ", "-"))
+    app_id = app_id_of(app_entry)
+    pin = pinned_download(app_entry, target_os)
 
     # All output for this app×OS goes in one directory
-    app_os_dir = apps_dir / app_id / target_os
-    logs_dir = app_os_dir / "logs"
+    app_os_dir = _path_inside(apps_dir, app_id, target_os)
+    logs_dir = _path_inside(apps_dir, app_id, target_os, "logs")
     app_os_dir.mkdir(parents=True, exist_ok=True)
     logs_dir.mkdir(parents=True, exist_ok=True)
 
     # Per-agent isolated logger (not root — avoids cross-agent log pollution)
     agent_logger = logging.getLogger(f"creator.{app_id}.{target_os}")
     agent_logger.setLevel(logging.INFO)
-    agent_log_path = logs_dir / "install-agent.log"
+    agent_log_path = _path_inside(apps_dir, app_id, target_os, "logs", "install-agent.log")
     file_handler = logging.FileHandler(str(agent_log_path), mode="w", encoding="utf-8")
     file_handler.setFormatter(
         logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -715,6 +734,7 @@ async def create_app_installer(
         sandbox_registry=my_sandboxes,
         target_os=target_os,
         strict_install_verify=strict_install_verify,
+        pin=pin,
     )
 
     all_tools = sandbox_tools + [submit_tool]
@@ -742,6 +762,13 @@ async def create_app_installer(
         f"The submit_result tool will verify the screenshot — if the app isn't visibly open "
         f"it will reject and you must keep trying. Remember to delete the sandbox when done."
     )
+    if pin:
+        prompt += (
+            "\n\nThe download of this app is pinned. The install script must contain the "
+            "block below unchanged, then call its function on a line of its own (after "
+            "installing curl if needed) and install the file it sets. It must not fetch "
+            f"the file in any other way.\n\n{download_block(pin, target_os)}"
+        )
 
     # Suppress noisy httpx request logging from sandbox HTTP calls
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -787,10 +814,10 @@ async def create_app_installer(
         # Early exit — no download available, just save the result
         if result.get("download_available") is False:
             app_os_dir.mkdir(parents=True, exist_ok=True)
-            (app_os_dir / "result.json").write_text(
+            _path_inside(apps_dir, app_id, target_os, "result.json").write_text(
                 json.dumps(result, indent=2, default=str, ensure_ascii=True), encoding="utf-8"
             )
-            app_json = apps_dir / app_id / "app.json"
+            app_json = _path_inside(apps_dir, app_id, "app.json")
             if not app_json.exists():
                 app_json.write_text(json.dumps(app_entry, indent=2, default=str), encoding="utf-8")
             logger.info(
@@ -802,31 +829,44 @@ async def create_app_installer(
         install_script = result.get("install_script", "")
         launch_script = result.get("launch_script", "")
 
+        if pin and install_script:
+            try:
+                check_install_script(install_script, pin, target_os)
+            except ValueError as e:
+                logger.error("Not saving the installer of %s/%s: %s", app_id, target_os, e)
+                return None
+
         ext = ".ps1" if target_os == "windows" else ".sh"
         if install_script:
-            (app_os_dir / f"install{ext}").write_text(install_script, encoding="utf-8")
+            _path_inside(apps_dir, app_id, target_os, f"install{ext}").write_text(
+                install_script, encoding="utf-8"
+            )
         if launch_script:
-            (app_os_dir / f"launch{ext}").write_text(launch_script, encoding="utf-8")
+            _path_inside(apps_dir, app_id, target_os, f"launch{ext}").write_text(
+                launch_script, encoding="utf-8"
+            )
 
         # Write extract_metadata script
         extract_script = result.get("extract_metadata_script", "")
         if extract_script:
-            (app_os_dir / f"extract_metadata{ext}").write_text(extract_script, encoding="utf-8")
+            _path_inside(apps_dir, app_id, target_os, f"extract_metadata{ext}").write_text(
+                extract_script, encoding="utf-8"
+            )
 
         # Write extracted metadata
         metadata = result.get("metadata")
         if metadata:
-            (app_os_dir / "metadata.json").write_text(
+            _path_inside(apps_dir, app_id, target_os, "metadata.json").write_text(
                 json.dumps(metadata, indent=2, default=str, ensure_ascii=True), encoding="utf-8"
             )
 
         # Write full result to logs
-        (logs_dir / "install-result.json").write_text(
+        _path_inside(apps_dir, app_id, target_os, "logs", "install-result.json").write_text(
             json.dumps(result, indent=2, default=str, ensure_ascii=True), encoding="utf-8"
         )
 
         # Write app.json at the app level (shared across OS targets)
-        app_json = apps_dir / app_id / "app.json"
+        app_json = _path_inside(apps_dir, app_id, "app.json")
         if not app_json.exists():
             app_json.write_text(json.dumps(app_entry, indent=2, default=str), encoding="utf-8")
 

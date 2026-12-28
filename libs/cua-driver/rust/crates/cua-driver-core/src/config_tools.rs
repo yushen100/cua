@@ -7,9 +7,9 @@
 use crate::{
     config_file, image_defaults,
     protocol::ToolResult,
-    tool::{ToolDef, ToolRegistry},
     tool_args::ArgsExt,
     walk_defaults::{self, WalkLimits},
+    wire::{ToolDef, Wire},
 };
 use serde_json::{json, Map, Value};
 use std::{
@@ -79,7 +79,7 @@ pub trait CursorDefaults: Send + Sync {
     ) -> Result<(), String>;
 }
 
-struct Settings {
+pub(crate) struct Settings {
     config: Arc<RwLock<DriverConfig>>,
     sessions: Option<Arc<SessionConfigRegistry>>,
     limits: WalkLimits,
@@ -88,7 +88,7 @@ struct Settings {
 }
 
 pub fn register(
-    registry: &mut ToolRegistry,
+    registry: &mut Wire,
     config: Arc<RwLock<DriverConfig>>,
     sessions: Option<Arc<SessionConfigRegistry>>,
     limits: WalkLimits,
@@ -123,14 +123,8 @@ pub fn register(
             name: "set_config".into(),
             description: "Update driver configuration. Changes to max_image_dimension take effect immediately.\n\n\
                 Pass each setting as its own field, e.g. `{\"max_image_dimension\": 0}`.\n\n\
-                `cursor.motion.style`, `cursor.motion.timing` and `cursor.motion.effects.<name>` \
-                (`on`, `off`, or `default`) save the default cursor motion for sessions started afterwards. \
-                `cursor.motion: \"default\"` clears every saved cursor motion default.\n\n\
-                `cursor.badges` (`minimal` default, `verbose`, or `off`) sets the agent cursor badge \
-                for every cursor at once.\n\n\
-                `cursor.float` (float at rest and while moving) and `cursor.halo` (soft glow) are \
-                `on` (default), `off` or `default`; `cursor.rotate` is `heading` (default), `lean`, \
-                `off` or `default`. All apply to every cursor at once.\n\n\
+                `cursor.badges` (`minimal` default, `verbose`, or `off`) sets when agent \
+                cursors show their session name, for every cursor at once.\n\n\
                 `get_window_state.max_elements` (1 to 5000) and `get_window_state.max_depth` \
                 (1 or more), or `0` to clear, are saved defaults for `get_window_state` \
                 reads that omit the argument and pass no `query` or `full_output`. A per-call \
@@ -139,18 +133,13 @@ pub fn register(
             read_only: false, destructive: false, idempotent: true, open_world: false,
         },
     ] {
-        let settings = settings.clone();
-        let read_only = def.read_only;
-        registry.register_handler(def, move |args| std::future::ready(settings.invoke(&args, read_only)));
+        registry.describe(def);
     }
+    registry.settings = Some(settings);
 }
-
 impl Settings {
-    fn invoke(&self, args: &Value, read_only: bool) -> ToolResult {
-        let session = self
-            .sessions
-            .as_deref()
-            .zip(args.get("_session_id").and_then(Value::as_str));
+    pub(crate) fn invoke(&self, args: &Value, read_only: bool, id: Option<&str>) -> ToolResult {
+        let session = self.sessions.as_deref().zip(id);
         let message = if read_only {
             "Driver configuration".to_owned()
         } else {

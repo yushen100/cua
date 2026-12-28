@@ -527,13 +527,6 @@ extension Server {
     func handleRunVM(name: String, body: Data?) async throws -> HTTPResponse {
         Logger.info("Running VM", metadata: ["name": name])
 
-        // Log the raw body data if available
-        if let body = body, let bodyString = String(data: body, encoding: .utf8) {
-            Logger.info("Run VM raw request body", metadata: ["name": name, "body": bodyString])
-        } else {
-            Logger.info("No request body or could not decode as string", metadata: ["name": name])
-        }
-
         do {
             Logger.info("Creating VM controller and parsing request", metadata: ["name": name])
             let request: RunVMRequest
@@ -566,6 +559,7 @@ extension Server {
 
             let networkMode = try request.parseNetworkMode()
             let vncPolicy = try request.validatedVNCPolicy(noDisplayDefault: false)
+            let vncListen = try request.parsedVNCListen()
             let noDisplay = request.noDisplay ?? false
             let hostDevices = try request.validatedHostDevices()
             let guestTimePort = try request.validatedTimeVsockPort()
@@ -601,6 +595,7 @@ extension Server {
                 networkMode: networkMode,
                 clipboard: request.clipboard ?? false,
                 vncPolicy: vncPolicy,
+                vncListen: vncListen,
                 forwards: request.forwards ?? [],
                 hostDevices: hostDevices,
                 guestTimePort: guestTimePort
@@ -1071,6 +1066,7 @@ extension Server {
         networkMode: NetworkMode? = nil,
         clipboard: Bool = false,
         vncPolicy: VNCPolicy = .enabled,
+        vncListen: VNCListen = .loopback,
         forwards: [UInt16] = [],
         hostDevices: HostDeviceOptions = .all,
         guestTimePort: UInt32? = nil
@@ -1102,6 +1098,7 @@ extension Server {
                     name: name,
                     noDisplay: noDisplay,
                     sharedDirectories: sharedDirectories,
+                    vncListen: vncListen,
                     recoveryMode: recoveryMode,
                     storage: storage,
                     diskPath: diskPath,

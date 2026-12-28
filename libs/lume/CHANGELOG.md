@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.11.11](https://github.com/trycua/cua/compare/lume-v0.11.10...lume-v0.11.11) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** install only complete images and lock the image cache ([#10853](https://github.com/trycua/cua/issues/10853)) ([de572b2](https://github.com/trycua/cua/commit/de572b23db8158ef8af919acc9b10ca41dae1c05))
+
+## [0.11.10](https://github.com/trycua/cua/compare/lume-v0.11.9...lume-v0.11.10) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** keep VNC on loopback, confine VM paths and verify installs ([#10840](https://github.com/trycua/cua/issues/10840)) ([812c4b1](https://github.com/trycua/cua/commit/812c4b1a7a6623efb14ca51f03a571f99545c707))
+
+## [0.11.9](https://github.com/trycua/cua/compare/lume-v0.11.8...lume-v0.11.9) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** require bearer auth on HTTP server and move daemon logs to private user directories ([#10796](https://github.com/trycua/cua/issues/10796)) ([f8189f9](https://github.com/trycua/cua/commit/f8189f949942bb3990f4668c1a326484d96cfce6))
+
+## [0.11.8](https://github.com/trycua/cua/compare/lume-v0.11.7...lume-v0.11.8) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** bind registry credentials to the host they belong to ([#10783](https://github.com/trycua/cua/issues/10783)) ([01f462e](https://github.com/trycua/cua/commit/01f462e07d19f2547e72699f30237e2bcf58f864))
+
+## [0.11.7](https://github.com/trycua/cua/compare/lume-v0.11.6...lume-v0.11.7) (2026-12-26)
+
+
+### Bug Fixes
+
+* **lume:** fail the installer when launchd does not load its LaunchAgent ([#10542](https://github.com/trycua/cua/issues/10542)) ([588e166](https://github.com/trycua/cua/commit/588e1662772d24f7b02445964772df5dbcf8f52c))
+
 ## [0.11.6](https://github.com/trycua/cua/compare/lume-v0.11.5...lume-v0.11.6) (2026-12-26)
 
 

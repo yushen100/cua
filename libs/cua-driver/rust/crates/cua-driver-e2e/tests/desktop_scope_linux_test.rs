@@ -22,8 +22,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use cua_driver_testkit::e2e::{
-    execute_case, recording_evidence, CaseSpec, Delivery, DriverRoute, Evidence, Observation,
-    OracleKind, RefusalCode, Scope, Targeting,
+    execute_case, recording_evidence, wayland_input_route, CaseSpec, Delivery, DriverRoute,
+    Evidence, Observation, OracleKind, RefusalCode, Scope, Targeting,
 };
 use cua_driver_testkit::{harness_app, Driver, McpDriver};
 
@@ -161,10 +161,8 @@ fn tree_contains(snap: &serde_json::Value, marker: &str) -> bool {
 }
 
 fn desktop_input_route() -> DriverRoute {
-    if std::env::var_os("CUA_INJECT_SOCKET").is_some() {
-        DriverRoute::LinuxCuaCompositorInject
-    } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        DriverRoute::LinuxWaylandVirtualPointer
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        wayland_input_route()
     } else {
         DriverRoute::LinuxXTest
     }
@@ -283,7 +281,7 @@ fn desktop_scope_windowless_click_lands_on_control() {
         };
 
         assert!(
-            first_text.to_lowercase().contains("desktop scope"),
+            first_text.contains("on the desktop"),
             "click not reported as desktop-scope: {first_text}"
         );
         assert!(
@@ -505,13 +503,16 @@ fn desktop_scope_hotkey_releases_modifiers() {
 }
 
 /// Route for a modified desktop drag. X11 holds the modifier through XTest.
-/// Every native Wayland session, including the nested cua-compositor lane,
-/// reaches desktop drags through the Wayland desktop pointer: the
-/// cua-compositor socket has no drag command, and its pointer commands carry
-/// no modifier state (its only modifier mask is transient inside a hotkey).
+/// The nested cua-compositor lane reaches desktop drags as a wlroots session
+/// does, through the Wayland desktop pointer: its socket has no drag command,
+/// and its pointer commands carry no modifier state (its only modifier mask is
+/// transient inside a hotkey).
 fn desktop_drag_route(native_wayland: bool) -> DriverRoute {
     if native_wayland {
-        DriverRoute::LinuxWaylandVirtualPointer
+        match wayland_input_route() {
+            DriverRoute::LinuxCuaCompositorInject => DriverRoute::LinuxWaylandVirtualPointer,
+            route => route,
+        }
     } else {
         DriverRoute::LinuxXTest
     }
@@ -519,7 +520,7 @@ fn desktop_drag_route(native_wayland: bool) -> DriverRoute {
 
 /// X11 holds the modifier for the whole desktop drag and releases it after.
 /// Native Wayland pointer routes cannot carry keyboard modifier state, so the
-/// driver must refuse with `modified_pointer_unavailable` before dispatch: the
+/// driver must refuse with the reason `modified_pointer_unavailable` before dispatch: the
 /// fixture under the gesture sees no press, drag, or click, and a following
 /// plain key still arrives unmodified.
 #[test]
@@ -539,7 +540,7 @@ fn desktop_scope_drag_holds_and_releases_modifier() {
         vec![OracleKind::FixtureState],
     );
     let case = if native_wayland {
-        case.expecting_refusal(vec![RefusalCode::ModifiedPointerUnavailable])
+        case.expecting_refusal(vec![RefusalCode::ForegroundUnavailable])
     } else {
         case
     };
@@ -589,17 +590,12 @@ fn desktop_scope_drag_holds_and_releases_modifier() {
                 .and_then(RefusalCode::from_driver_code);
             assert_eq!(
                 code,
-                Some(RefusalCode::ModifiedPointerUnavailable),
+                Some(RefusalCode::ForegroundUnavailable),
                 "native Wayland returned the wrong refusal: {}; raw={}",
                 drag.text(),
                 drag.raw
             );
-            assert_eq!(
-                drag.text(),
-                "modified drags are unavailable on native Wayland: the pointer route cannot \
-                 carry keyboard modifier state. Drag without the modifier, or use the app's menu \
-                 item or keyboard shortcut."
-            );
+            assert_eq!(drag.structured()["reason"], "modified_pointer_unavailable");
             assert_eq!(drag.structured()["effect"], "refused");
             std::thread::sleep(Duration::from_millis(250));
             let after = ax_snapshot(&mut driver, &window_session, pid, wid);

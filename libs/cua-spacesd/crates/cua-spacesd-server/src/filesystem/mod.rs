@@ -6,6 +6,7 @@
 
 pub mod offworker;
 pub mod paths;
+mod relocate;
 pub mod runas;
 pub mod watch;
 pub mod write;
@@ -489,35 +490,6 @@ fn list_dir_blocking(
     Ok((walk.out, walk.more))
 }
 
-/// Recursively copies (used when `rename` crosses filesystems).
-fn copy_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(from)?;
-    if meta.is_dir() {
-        std::fs::create_dir_all(to)?;
-        for entry in std::fs::read_dir(from)? {
-            let entry = entry?;
-            copy_recursive(&entry.path(), &to.join(entry.file_name()))?;
-        }
-        std::fs::set_permissions(to, meta.permissions())?;
-    } else if meta.file_type().is_symlink() {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
-        #[cfg(not(unix))]
-        std::fs::copy(from, to).map(|_| ())?;
-    } else {
-        std::fs::copy(from, to)?;
-    }
-    Ok(())
-}
-
-fn remove_any(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
-        Ok(_) => std::fs::remove_file(path),
-        Err(e) => Err(e),
-    }
-}
-
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
 #[tonic::async_trait]
@@ -681,49 +653,25 @@ impl FilesystemService for FilesystemServiceImpl {
             body.run_as.clear();
             return client.r#move(body).await;
         }
-        tokio::fs::symlink_metadata(&source)
-            .await
-            .map_err(|e| io_status(&e, &source))?;
-        if tokio::fs::symlink_metadata(&destination).await.is_ok() {
-            if !body.overwrite {
-                return Err(StatusBuilder::new(
-                    Code::AlreadyExists,
-                    ErrorReason::PathExists,
-                    format!("{} already exists", destination.display()),
-                )
-                .meta("path", destination.display())
-                .build());
-            }
-            let dest = destination.clone();
-            tokio::task::spawn_blocking(move || remove_any(&dest))
-                .await
-                .map_err(|e| crate::error::internal(e.to_string()))?
-                .map_err(|e| io_status(&e, &destination))?;
-        }
-        if body.create_parents {
-            if let Some(parent) = destination.parent() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(|e| io_status(&e, parent))?;
-            }
-        }
-        if let Err(error) = tokio::fs::rename(&source, &destination).await {
-            #[cfg(unix)]
-            let cross_device = error.raw_os_error() == Some(libc::EXDEV);
-            #[cfg(not(unix))]
-            let cross_device = error.raw_os_error() == Some(17); // ERROR_NOT_SAME_DEVICE
-            if !cross_device {
-                return Err(io_status(&error, &source));
-            }
-            let (from, to) = (source.clone(), destination.clone());
-            tokio::task::spawn_blocking(move || {
-                copy_recursive(&from, &to)?;
-                remove_any(&from)
-            })
-            .await
-            .map_err(|e| crate::error::internal(e.to_string()))?
-            .map_err(|e| io_status(&e, &destination))?;
-        }
+        // One blocking step: a request that is dropped midway still finishes
+        // or undoes its move.
+        let (from, to) = (source, destination.clone());
+        tokio::task::spawn_blocking(move || {
+            relocate::move_entry(&from, &to, body.overwrite, body.create_parents)
+        })
+        .await
+        .map_err(|e| crate::error::internal(e.to_string()))?
+        .map_err(|e| match e {
+            relocate::MoveError::Invalid(message) => crate::error::invalid(message),
+            relocate::MoveError::Exists => StatusBuilder::new(
+                Code::AlreadyExists,
+                ErrorReason::PathExists,
+                format!("{} already exists", destination.display()),
+            )
+            .meta("path", destination.display())
+            .build(),
+            relocate::MoveError::Io(e, path) => io_status(&e, &path),
+        })?;
         Ok(Response::new(MoveResponse {
             entry: Some(stat(&destination, false, xattr::DEFAULT_NAMESPACE).await?),
         }))
@@ -1364,20 +1312,22 @@ impl FilesystemService for FilesystemServiceImpl {
         &self,
         request: Request<CreateSignedUrlRequest>,
     ) -> Result<Response<CreateSignedUrlResponse>, Status> {
-        let viewer = crate::auth::caller(&request).viewer;
-        let body = request.into_inner();
-        if !body.run_as.is_empty() && viewer.is_some() {
+        let caller = crate::auth::caller(&request);
+        // A URL signed for an account is bound to it, so it ends with the
+        // account's access. Only the root token signs one bound to no one.
+        if caller.viewer.is_some() || (caller.asserted && caller.account.is_none()) {
             return Err(StatusBuilder::new(
                 Code::PermissionDenied,
                 ErrorReason::PermissionDenied,
-                "viewer ticket: run_as is not allowed",
+                "only the Space's owner or an account that may edit it can sign file URLs",
             )
             .build());
         }
+        let body = request.into_inner();
         // The user must exist and be reachable now: a URL for a user the
         // agent cannot act as would only fail later, at the holder.
         let path = if body.run_as.is_empty() {
-            self.resolve_as(viewer.as_deref(), &body.path)?
+            self.resolve(&body.path)?
         } else {
             let user = self.state.runas.check(&body.run_as)?;
             self.state.resolver.resolve_for(&user, &body.path)?
@@ -1398,11 +1348,15 @@ impl FilesystemService for FilesystemServiceImpl {
             method,
             &path.display().to_string(),
             SystemTime::now() + ttl,
-            &body.content_type,
-            &body.download_name,
-            &body.run_as,
-            body.create_parents,
-        );
+            crate::http::files::Extras {
+                content_type: body.content_type,
+                download_name: body.download_name,
+                run_as: body.run_as,
+                create_parents: body.create_parents,
+            },
+            caller.account.as_ref(),
+        )
+        .map_err(crate::error::invalid)?;
         Ok(Response::new(CreateSignedUrlResponse {
             url_path: signed.url_path,
             expires_at: Some(timestamp(signed.expires_at)),

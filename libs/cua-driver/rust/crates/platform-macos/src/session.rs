@@ -51,15 +51,47 @@ extern "C" {
     fn CGSessionCopyCurrentDictionary() -> core_foundation::dictionary::CFDictionaryRef;
 }
 
-use std::sync::{Mutex, Once};
+use crate::event_cache::EventCache;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
 
 /// Safety TTL for the cached unlocked (`false`) screen-lock flag while
-/// distributed and workspace notifications are registered. Every lock, unlock,
-/// screen-saver, session-switch, and display-sleep/wake notification
-/// invalidates the cache without synthesizing `true` so the next check confirms
+/// distributed and workspace notifications are registered. Scaled per process
+/// by [`jittered_observer_ttl`] (`±15%`) so co-located daemon processes do not
+/// expire their lock cache in lockstep. Every lock, unlock, screen-saver,
+/// session-switch, and display- or system-sleep/wake notification invalidates
+/// the cache without synthesizing `true` so the next check confirms
 /// `CGSSessionScreenIsLocked` live; locked (`true`) results are never cached.
-const SCREEN_LOCK_CACHE_TTL: Duration = Duration::from_secs(60);
+pub(crate) const SCREEN_LOCK_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Bound on background pre-warm / refresh probes of [`UNLOCKED`] and on the
+/// fallback [`screen_locked`] probe.
+const SCREEN_LOCK_PREWARM_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Scale an observer-backed safety TTL by a deterministic per-process factor in
+/// `[0.85, 1.15]` (`±15%`) so co-located processes do not expire caches in
+/// lockstep.
+pub(crate) fn jittered_observer_ttl(base: Duration) -> Duration {
+    jittered_observer_ttl_for_pid(base, std::process::id())
+}
+
+fn jittered_observer_ttl_for_pid(base: Duration, pid: u32) -> Duration {
+    // SplitMix64 finalizer spreads consecutive PIDs across 85..=115%.
+    let mut z = u64::from(pid).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let pct = 85u128 + u128::from(z % 31);
+    let nanos = base.as_nanos().saturating_mul(pct) / 100;
+    let secs = u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX);
+    let subsec_nanos = if secs == u64::MAX {
+        999_999_999
+    } else {
+        (nanos % 1_000_000_000) as u32
+    };
+    Duration::new(secs, subsec_nanos)
+}
 
 const DISTRIBUTED_INVALIDATION_NOTIFICATIONS: &[&str] = &[
     "com.apple.screenIsLocked",
@@ -72,121 +104,40 @@ const WORKSPACE_INVALIDATION_NOTIFICATIONS: &[&str] = &[
     "NSWorkspaceSessionDidResignActiveNotification",
     "NSWorkspaceScreensDidSleepNotification",
     "NSWorkspaceScreensDidWakeNotification",
+    "NSWorkspaceWillSleepNotification",
+    "NSWorkspaceDidWakeNotification",
 ];
 
-struct ScreenLockCache {
-    /// Incremented on every notification or invalidation (including a live
-    /// `locked = true` probe) so a concurrent `CGSessionCopyCurrentDictionary`
-    /// read started before the transition cannot write a stale `false` back.
-    generation: u64,
-    /// Cached unlocked (`false`) observation and its timestamp. `true` is never
-    /// cached so subsequent checks always confirm lock state live.
-    entry: Option<(bool, Instant)>,
-    observer_installed: bool,
+/// Holds only that the screen is unlocked: a locked one is always read again.
+static UNLOCKED: EventCache<()> = EventCache::new();
+
+fn handle_screen_lock_invalidation_on(cache: &EventCache<()>) {
+    cache.invalidate();
+    crate::input::skylight::invalidate_primed_key_windows();
+    crate::windows::invalidate_window_description_cache();
 }
 
-impl ScreenLockCache {
-    const fn new() -> Self {
-        Self {
-            generation: 0,
-            entry: None,
-            observer_installed: false,
-        }
+/// Invalidate the shared screen-lock cache entry, primed key windows, and the
+/// window description cache so the next check confirms
+/// `CGSSessionScreenIsLocked` live.
+pub(crate) fn handle_screen_lock_invalidation() {
+    handle_screen_lock_invalidation_on(&UNLOCKED);
+}
+
+/// Subscribe once to lock, unlock, screen-saver, session-switch, and display-
+/// and system-sleep/wake notifications on a private serial `NSOperationQueue`
+/// so [`screen_locked`] avoids issuing `CGSessionCopyCurrentDictionary` on
+/// every unlocked action. Every notification only invalidates the cached
+/// unlocked entry so the next check confirms lock state live. Safe to call from
+/// any thread; no-op without graphic access.
+pub(crate) fn install_screen_lock_observer() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.load(Ordering::Acquire) {
+        return true;
     }
-
-    fn invalidate(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.entry = None;
-    }
-
-    fn record_probe(&mut self, generation: u64, locked: bool, fetched_at: Instant) {
-        if self.generation == generation && self.observer_installed {
-            if !locked {
-                self.entry = Some((false, fetched_at));
-            } else {
-                // Never cache `true`: invalidate to clear any prior unlocked
-                // entry and bump `generation` so a concurrent pre-lock `false`
-                // probe cannot write back a stale unlocked result.
-                self.invalidate();
-            }
-        }
-    }
-
-    fn mark_observer_installed(&mut self) {
-        if !self.observer_installed {
-            self.observer_installed = true;
-            self.invalidate();
-        }
-    }
-}
-
-fn screen_lock_cache() -> &'static Mutex<ScreenLockCache> {
-    static CACHE: Mutex<ScreenLockCache> = Mutex::new(ScreenLockCache::new());
-    &CACHE
-}
-
-fn lock_screen_lock_cache(
-    cache: &Mutex<ScreenLockCache>,
-) -> std::sync::MutexGuard<'_, ScreenLockCache> {
-    cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn screen_locked_cached_with<N, F>(
-    cache: &Mutex<ScreenLockCache>,
-    ttl: Duration,
-    now: N,
-    probe: F,
-) -> bool
-where
-    N: Fn() -> Instant,
-    F: FnOnce() -> bool,
-{
-    let (generation, should_store) = {
-        let guard = lock_screen_lock_cache(cache);
-        if guard.observer_installed {
-            let current = now();
-            if let Some((false, fetched_at)) = guard.entry {
-                let age = current
-                    .checked_duration_since(fetched_at)
-                    .unwrap_or(Duration::ZERO);
-                if age < ttl {
-                    return false;
-                }
-            }
-        }
-        (guard.generation, guard.observer_installed)
-    };
-    let locked = probe();
-    if should_store {
-        let fetched_at = now();
-        lock_screen_lock_cache(cache).record_probe(generation, locked, fetched_at);
-    }
-    locked
-}
-
-fn screen_locked_fresh_with<N, F>(cache: &Mutex<ScreenLockCache>, now: N, probe: F) -> bool
-where
-    N: Fn() -> Instant,
-    F: FnOnce() -> bool,
-{
-    let generation = lock_screen_lock_cache(cache).generation;
-    let locked = probe();
-    let fetched_at = now();
-    lock_screen_lock_cache(cache).record_probe(generation, locked, fetched_at);
-    locked
-}
-
-/// Subscribe once to lock, unlock, screen-saver, session-switch, and
-/// display-sleep notifications on a private serial `NSOperationQueue` so
-/// [`screen_locked`] avoids issuing `CGSessionCopyCurrentDictionary` on every
-/// unlocked action. Every notification only invalidates the cached unlocked
-/// entry so the next check confirms lock state live. Safe to call from any
-/// thread; no-op without graphic access.
-pub(crate) fn install_screen_lock_observer() {
     if !has_graphic_access() {
-        return;
+        return false;
     }
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
@@ -214,11 +165,13 @@ pub(crate) fn install_screen_lock_observer() {
         };
 
         fn on_invalidated() {
-            lock_screen_lock_cache(screen_lock_cache()).invalidate();
+            handle_screen_lock_invalidation();
+            crate::events::note_displays();
         }
         fn on_session_became_active() {
-            lock_screen_lock_cache(screen_lock_cache()).invalidate();
+            UNLOCKED.invalidate();
             crate::input::skylight::invalidate_space_cache();
+            crate::windows::invalidate_window_description_cache();
         }
 
         // SAFETY: `+[NSDistributedNotificationCenter defaultCenter]` returns an
@@ -249,8 +202,15 @@ pub(crate) fn install_screen_lock_observer() {
 
         // Mark installed only after observers are registered so no lock
         // transition is missed between installation and the first cached read.
-        lock_screen_lock_cache(screen_lock_cache()).mark_observer_installed();
+        UNLOCKED.observe();
+        crate::input::skylight::invalidate_primed_key_windows();
+        INSTALLED.store(true, Ordering::Release);
     });
+    INSTALLED.load(Ordering::Acquire)
+}
+
+fn read_unlocked() -> Option<()> {
+    (!read_screen_locked_live()).then_some(())
 }
 
 fn read_screen_locked_live() -> bool {
@@ -283,7 +243,8 @@ fn read_screen_locked_live() -> bool {
 /// Whether the login session currently reports its screen as locked
 /// (`CGSSessionScreenIsLocked` in `CGSessionCopyCurrentDictionary`).
 ///
-/// Only unlocked (`false`) results are cached (up to [`SCREEN_LOCK_CACHE_TTL`]).
+/// Only unlocked (`false`) results are cached (up to the PID-jittered
+/// [`SCREEN_LOCK_CACHE_TTL`]).
 /// Distributed lock/unlock/screen-saver and workspace session/sleep
 /// notifications only invalidate the cache without synthesizing `true`, so
 /// `NSWorkspaceSessionDidResignActiveNotification` on multi-session hosts (Fast
@@ -295,19 +256,45 @@ fn read_screen_locked_live() -> bool {
 /// behind the lock screen (`loginwindow` frontmost) even before a password is
 /// required, and while that holds every app's `AXWindows` reads as empty.
 /// Callers that require an uncached check even when recently unlocked (such as
-/// `locked_input`, degraded AX reads where `AXWindows` is empty, or post-wake
-/// shield polling) call [`screen_locked_fresh`]. `false` when the session
-/// dictionary is unavailable (no window-server session) or the key is absent.
+/// per-key `locked_input` dispatch checks, degraded AX reads where `AXWindows`
+/// is empty or the app is unresponsive, or post-wake shield polling) call
+/// [`screen_locked_fresh`] or [`screen_locked_fresh_bounded`]. Returns `false`
+/// when the session dictionary is unavailable (no window-server session) or
+/// the key is absent, and returns `true` (fail-closed) if a live probe exceeds
+/// [`SCREEN_LOCK_PREWARM_TIMEOUT`] so callers never block indefinitely.
 pub fn screen_locked() -> bool {
+    let ttl = jittered_observer_ttl(SCREEN_LOCK_CACHE_TTL);
+    if UNLOCKED.cached(ttl).is_some() {
+        return false;
+    }
     if !has_graphic_access() {
         return false;
     }
     install_screen_lock_observer();
-    screen_locked_cached_with(
-        screen_lock_cache(),
-        SCREEN_LOCK_CACHE_TTL,
+    screen_locked_fresh_bounded(SCREEN_LOCK_PREWARM_TIMEOUT).unwrap_or(true)
+}
+
+pub(crate) fn screen_locked_if_cached_with(
+    cache: &EventCache<()>,
+    ttl: Duration,
+    now: impl FnOnce() -> Instant,
+) -> Option<bool> {
+    cache.cached_with(ttl, now).map(|()| false)
+}
+
+/// Returns `Some(false)` when the session lock-state notification observer is
+/// installed and the cache holds an uninvalidated unlocked entry younger than
+/// the PID-jittered [`SCREEN_LOCK_CACHE_TTL`].
+///
+/// Returns `None` without calling `CGSessionCopyCurrentDictionary` when the
+/// observer is not installed or the cache is empty, expired, invalidated, or
+/// timestamped ahead of the current clock. Locked (`true`) observations are
+/// never stored in [`UNLOCKED`], so recovery probes always confirm live.
+pub(crate) fn screen_locked_if_cached() -> Option<bool> {
+    screen_locked_if_cached_with(
+        &UNLOCKED,
+        jittered_observer_ttl(SCREEN_LOCK_CACHE_TTL),
         Instant::now,
-        read_screen_locked_live,
     )
 }
 
@@ -320,7 +307,332 @@ pub fn screen_locked_fresh() -> bool {
     if !has_graphic_access() {
         return false;
     }
-    screen_locked_fresh_with(screen_lock_cache(), Instant::now, read_screen_locked_live)
+    UNLOCKED.refresh(read_unlocked).is_none()
+}
+
+struct ScreenLockFlightState {
+    /// `None` while the worker is running, `Some(Some(locked))` on normal
+    /// return, and `Some(None)` if the worker panicked.
+    result: Option<Option<bool>>,
+    /// Active callers still awaiting this flight.
+    waiters: usize,
+    /// Set once the last active waiter times out so subsequent callers fail
+    /// fast until the abandoned worker exits.
+    stalled: bool,
+}
+
+struct ScreenLockFlight {
+    generation: u64,
+    state: Mutex<ScreenLockFlightState>,
+    done: Condvar,
+    expired: Arc<AtomicBool>,
+}
+
+/// Single-slot, generation-fenced, 0-TTL gate for bounded screen-lock probes.
+///
+/// Concurrent callers observing the same cache generation join a healthy
+/// in-flight probe (waiting up to their own `timeout`) instead of spawning a
+/// second thread or failing immediately. Once every waiter has timed out, the
+/// flight is marked `stalled` and `expired`: later callers fail fast until the
+/// worker finishes, and a late `false` result skips populating the cache.
+/// Lock order is strictly `current` -> `flight.state` (never reversed, and
+/// [`UNLOCKED`] is never held when acquiring either lock).
+struct ScreenLockGate {
+    current: Mutex<Option<Arc<ScreenLockFlight>>>,
+}
+
+impl ScreenLockGate {
+    const fn new() -> Self {
+        Self {
+            current: Mutex::new(None),
+        }
+    }
+
+    fn join_or_start<F>(
+        self: &Arc<Self>,
+        generation: u64,
+        probe: F,
+    ) -> Option<Arc<ScreenLockFlight>>
+    where
+        F: FnOnce(Arc<AtomicBool>) -> bool + Send + 'static,
+    {
+        let mut slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flight) = slot.as_ref() {
+            let mut st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.stalled || flight.generation != generation {
+                return None;
+            }
+            st.waiters = st.waiters.saturating_add(1);
+            return Some(Arc::clone(flight));
+        }
+        let flight = Arc::new(ScreenLockFlight {
+            generation,
+            state: Mutex::new(ScreenLockFlightState {
+                result: None,
+                waiters: 1,
+                stalled: false,
+            }),
+            done: Condvar::new(),
+            expired: Arc::new(AtomicBool::new(false)),
+        });
+        let worker_gate = Arc::clone(self);
+        let worker_flight = Arc::clone(&flight);
+        let worker_expired = Arc::clone(&flight.expired);
+        std::thread::Builder::new()
+            .name("cua-screen-lock".into())
+            .spawn(move || {
+                let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    probe(worker_expired)
+                }))
+                .ok();
+                // Publish and clear under `current` -> `flight.state` so no
+                // caller can join a finished flight and nothing is retained.
+                let mut slot = worker_gate
+                    .current
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if slot
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &worker_flight))
+                {
+                    *slot = None;
+                }
+                let mut st = worker_flight
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.result = Some(answer);
+                worker_flight.done.notify_all();
+            })
+            .ok()?;
+        *slot = Some(Arc::clone(&flight));
+        Some(flight)
+    }
+
+    fn is_in_flight(&self) -> bool {
+        self.current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+}
+
+static SCREEN_LOCK_GATE: LazyLock<Arc<ScreenLockGate>> =
+    LazyLock::new(|| Arc::new(ScreenLockGate::new()));
+
+fn screen_locked_fresh_bounded_with<F>(
+    gate: &Arc<ScreenLockGate>,
+    has_graphic: bool,
+    generation: u64,
+    timeout: Duration,
+    probe: F,
+) -> Option<bool>
+where
+    F: FnOnce(Arc<AtomicBool>) -> bool + Send + 'static,
+{
+    if !has_graphic {
+        return Some(false);
+    }
+    if timeout.is_zero() {
+        return None;
+    }
+    let flight = gate.join_or_start(generation, probe)?;
+    let st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut st, _) = flight
+        .done
+        .wait_timeout_while(st, timeout, |s| s.result.is_none())
+        .unwrap_or_else(|e| e.into_inner());
+    st.waiters = st.waiters.saturating_sub(1);
+    match st.result {
+        Some(answer) => answer,
+        None => {
+            if st.waiters == 0 {
+                st.stalled = true;
+                flight.expired.store(true, Ordering::Release);
+            }
+            None
+        }
+    }
+}
+
+/// Bounded version of [`screen_locked_fresh`] backed by a single-slot,
+/// generation-fenced gate so a stalled `CGSessionCopyCurrentDictionary` IPC
+/// never blocks past `timeout` or spawns unbounded worker threads.
+///
+/// Concurrent callers observing the same cache generation coalesce onto a
+/// healthy in-flight probe up to their own `timeout`. Returns `Some(false)`
+/// immediately without graphic-session access, and `None` when `timeout` is
+/// zero, expires, panics, an earlier probe is stalled, or a lock-state
+/// invalidation advanced the generation while an earlier probe was running.
+pub(crate) fn screen_locked_fresh_bounded(timeout: Duration) -> Option<bool> {
+    if !has_graphic_access() {
+        return Some(false);
+    }
+    let generation = UNLOCKED.generation();
+    screen_locked_fresh_bounded_with(&SCREEN_LOCK_GATE, true, generation, timeout, |expired| {
+        let in_time = || !expired.load(Ordering::Acquire);
+        UNLOCKED.refresh_if(in_time, read_unlocked).is_none()
+    })
+}
+
+fn prewarm_screen_lock_cache_with(
+    has_graphic: bool,
+    install_observer: impl FnOnce() -> bool,
+    spawn: impl FnOnce(Duration),
+) -> bool {
+    if !has_graphic || !install_observer() {
+        return false;
+    }
+    spawn(SCREEN_LOCK_PREWARM_TIMEOUT);
+    true
+}
+
+/// Spawn one non-blocking bounded probe after [`install_screen_lock_observer`]
+/// succeeds so [`UNLOCKED`] is populated before the first interactive action
+/// instead of hitting a cold `CGSessionCopyCurrentDictionary` burst under load.
+/// No-op without graphic access, and concurrent callers coalesce onto the same
+/// in-flight probe via [`screen_locked_fresh_bounded`].
+pub(crate) fn prewarm_screen_lock_cache() {
+    static STARTED: Once = Once::new();
+    if STARTED.is_completed() {
+        return;
+    }
+    prewarm_screen_lock_cache_with(
+        has_graphic_access(),
+        install_screen_lock_observer,
+        |timeout| {
+            STARTED.call_once(|| {
+                let _ = std::thread::Builder::new()
+                    .name("cua-lock-prewarm".into())
+                    .spawn(move || {
+                        let _ = screen_locked_fresh_bounded(timeout);
+                    });
+            });
+        },
+    );
+}
+
+fn screen_locked_cached_bounded_with<N, I, F>(
+    cache: &EventCache<()>,
+    ttl: Duration,
+    timeout: Duration,
+    now: N,
+    install_observer: I,
+    probe_fresh: F,
+) -> Option<bool>
+where
+    N: FnOnce() -> Instant,
+    I: FnOnce() -> bool,
+    F: FnOnce(Duration) -> Option<bool>,
+{
+    if cache.cached_with(ttl, now).is_some() {
+        return Some(false);
+    }
+    if timeout.is_zero() {
+        return None;
+    }
+    let _ = install_observer();
+    probe_fresh(timeout)
+}
+
+/// Deadline-bounded cached check of `CGSSessionScreenIsLocked`.
+///
+/// Fast path: when distributed and workspace invalidation observers are
+/// installed and an unlocked (`false`) observation is still within the
+/// PID-jittered [`SCREEN_LOCK_CACHE_TTL`], returns `Some(false)` immediately
+/// with zero IPCs (no `SessionGetInfo` or `CGSessionCopyCurrentDictionary`),
+/// even when `timeout` is zero.
+///
+/// Slow path (miss, expiry, or observers not yet installed): returns `None`
+/// immediately when `timeout` is zero; otherwise ensures the invalidation
+/// observers are installed via [`install_screen_lock_observer`] and delegates
+/// to [`screen_locked_fresh_bounded`] (`SCREEN_LOCK_GATE`), which coalesces
+/// concurrent callers, bounds waiting to `timeout`, never caches `true`, and
+/// preserves the generation fence against stale `false` writeback.
+pub(crate) fn screen_locked_cached_bounded(timeout: Duration) -> Option<bool> {
+    screen_locked_cached_bounded_with(
+        &UNLOCKED,
+        jittered_observer_ttl(SCREEN_LOCK_CACHE_TTL),
+        timeout,
+        Instant::now,
+        install_screen_lock_observer,
+        screen_locked_fresh_bounded,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_screen_lock_cache_if_expired_with<N, G, I, S>(
+    cache: &EventCache<()>,
+    ttl: Duration,
+    now: N,
+    gate_in_flight: bool,
+    refresh_flag: &AtomicBool,
+    has_graphic: G,
+    install_observer: I,
+    spawn: S,
+) -> bool
+where
+    N: FnOnce() -> Instant,
+    G: FnOnce() -> bool,
+    I: FnOnce() -> bool,
+    S: FnOnce(Duration) -> bool,
+{
+    if cache.cached_with(ttl, now).is_some() || gate_in_flight {
+        return false;
+    }
+    if !has_graphic() || !install_observer() {
+        return false;
+    }
+    if refresh_flag
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    if !spawn(SCREEN_LOCK_PREWARM_TIMEOUT) {
+        refresh_flag.store(false, Ordering::Release);
+        return false;
+    }
+    true
+}
+
+struct ResetRefreshFlag(&'static AtomicBool);
+
+impl Drop for ResetRefreshFlag {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Trigger at most one non-blocking bounded refresh of [`UNLOCKED`] when the
+/// cached entry is missing or past the PID-jittered [`SCREEN_LOCK_CACHE_TTL`].
+///
+/// Called when `get_window_state` enters so a long-lived daemon whose startup
+/// pre-warm expired refreshes `UNLOCKED` off the interactive critical path.
+/// Zero IPCs when the cache is still fresh; coalesces with concurrent callers
+/// on `SCREEN_LOCK_GATE`, skips spawning while any probe is already running or
+/// stalled, never caches `true`, and remains generation-fenced against lock
+/// notifications arriving mid-flight.
+pub(crate) fn refresh_screen_lock_cache_if_expired() {
+    static REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    let _ = refresh_screen_lock_cache_if_expired_with(
+        &UNLOCKED,
+        jittered_observer_ttl(SCREEN_LOCK_CACHE_TTL),
+        Instant::now,
+        SCREEN_LOCK_GATE.is_in_flight(),
+        &REFRESH_IN_FLIGHT,
+        has_graphic_access,
+        install_screen_lock_observer,
+        |timeout| {
+            std::thread::Builder::new()
+                .name("cua-lock-refresh".into())
+                .spawn(move || {
+                    let _reset = ResetRefreshFlag(&REFRESH_IN_FLIGHT);
+                    let _ = screen_locked_fresh_bounded(timeout);
+                })
+                .is_ok()
+        },
+    );
 }
 
 #[cfg(test)]
@@ -333,277 +645,7 @@ mod tests {
     fn screen_lock_probe_does_not_abort() {
         let _ = screen_locked();
         let _ = screen_locked_fresh();
-    }
-
-    #[test]
-    fn screen_lock_cache_hits_invalidates_and_rejects_stale_reads() {
-        use std::cell::Cell;
-
-        let cache = Mutex::new(ScreenLockCache::new());
-        let t0 = Instant::now();
-        let clock = Cell::new(t0);
-        let probes = Cell::new(0u32);
-        let ttl = Duration::from_secs(60);
-
-        // Before the observer is installed, every read probes live and does not cache.
-        for _ in 0..2 {
-            assert!(!screen_locked_cached_with(
-                &cache,
-                ttl,
-                || clock.get(),
-                || {
-                    probes.set(probes.get() + 1);
-                    false
-                }
-            ));
-        }
-        assert_eq!(probes.get(), 2);
-
-        // Once installed, first unlocked read populates cache; subsequent reads within TTL hit cache.
-        lock_screen_lock_cache(&cache).mark_observer_installed();
-        assert!(!screen_locked_cached_with(
-            &cache,
-            ttl,
-            || clock.get(),
-            || {
-                probes.set(probes.get() + 1);
-                false
-            }
-        ));
-        clock.set(t0 + Duration::from_secs(59));
-        assert!(!screen_locked_cached_with(
-            &cache,
-            ttl,
-            || clock.get(),
-            || { panic!("cached unlocked state must not probe within TTL") }
-        ));
-        assert_eq!(probes.get(), 3);
-
-        // Invalidation clears the cached unlocked entry so the next read verifies live.
-        let gen_before = lock_screen_lock_cache(&cache).generation;
-        lock_screen_lock_cache(&cache).invalidate();
-        assert_eq!(
-            lock_screen_lock_cache(&cache).generation,
-            gen_before.wrapping_add(1)
-        );
-        assert!(lock_screen_lock_cache(&cache).entry.is_none());
-        assert!(!screen_locked_cached_with(
-            &cache,
-            ttl,
-            || clock.get(),
-            || {
-                probes.set(probes.get() + 1);
-                false
-            }
-        ));
-        assert_eq!(probes.get(), 4);
-
-        // A stale concurrent read that started before `invalidate()` cannot write `false` back.
-        lock_screen_lock_cache(&cache).invalidate();
-        let stale = screen_locked_cached_with(
-            &cache,
-            ttl,
-            || clock.get(),
-            || {
-                lock_screen_lock_cache(&cache).invalidate();
-                false
-            },
-        );
-        assert!(!stale);
-        assert!(lock_screen_lock_cache(&cache).entry.is_none());
-        assert!(screen_locked_cached_with(
-            &cache,
-            ttl,
-            || clock.get(),
-            || {
-                probes.set(probes.get() + 1);
-                true
-            }
-        ));
-        assert_eq!(probes.get(), 5);
-
-        // `screen_locked_fresh_with` always probes live, respects concurrent invalidation,
-        // and caches `false` when no invalidation happened in flight.
-        assert!(!screen_locked_fresh_with(
-            &cache,
-            || clock.get(),
-            || {
-                probes.set(probes.get() + 1);
-                lock_screen_lock_cache(&cache).invalidate();
-                false
-            }
-        ));
-        assert_eq!(probes.get(), 6);
-        assert!(lock_screen_lock_cache(&cache).entry.is_none());
-
-        assert!(!screen_locked_fresh_with(
-            &cache,
-            || clock.get(),
-            || {
-                probes.set(probes.get() + 1);
-                false
-            }
-        ));
-        assert_eq!(probes.get(), 7);
-        assert!(!screen_locked_cached_with(
-            &cache,
-            ttl,
-            || clock.get(),
-            || { panic!("fresh unlocked read should refresh cached value") }
-        ));
-
-        // Expiry past TTL triggers a fresh probe.
-        clock.set(clock.get() + ttl);
-        assert!(!screen_locked_cached_with(
-            &cache,
-            ttl,
-            || clock.get(),
-            || {
-                probes.set(probes.get() + 1);
-                false
-            }
-        ));
-        assert_eq!(probes.get(), 8);
-    }
-
-    #[test]
-    fn screen_lock_cache_never_caches_locked_result() {
-        use std::cell::Cell;
-
-        let cache = Mutex::new(ScreenLockCache::new());
-        lock_screen_lock_cache(&cache).mark_observer_installed();
-        let clock = Cell::new(Instant::now());
-        let probes = Cell::new(0u32);
-        let ttl = Duration::from_secs(60);
-
-        // `screen_locked_cached_with` returning `true` does not populate the cache.
-        assert!(screen_locked_cached_with(
-            &cache,
-            ttl,
-            || clock.get(),
-            || {
-                probes.set(probes.get() + 1);
-                true
-            }
-        ));
-        assert_eq!(probes.get(), 1);
-        assert!(lock_screen_lock_cache(&cache).entry.is_none());
-
-        // An immediate follow-up call (same instant, no notification) probes live and sees `false`.
-        assert!(!screen_locked_cached_with(
-            &cache,
-            ttl,
-            || clock.get(),
-            || {
-                probes.set(probes.get() + 1);
-                false
-            }
-        ));
-        assert_eq!(probes.get(), 2);
-        assert_eq!(
-            lock_screen_lock_cache(&cache).entry,
-            Some((false, clock.get()))
-        );
-
-        // `screen_locked_fresh_with` returning `true` clears a cached `false` and never caches `true`.
-        assert!(screen_locked_fresh_with(
-            &cache,
-            || clock.get(),
-            || {
-                probes.set(probes.get() + 1);
-                true
-            }
-        ));
-        assert_eq!(probes.get(), 3);
-        assert!(lock_screen_lock_cache(&cache).entry.is_none());
-
-        // Next cached check immediately probes live and observes `false` without waiting for TTL.
-        assert!(!screen_locked_cached_with(
-            &cache,
-            ttl,
-            || clock.get(),
-            || {
-                probes.set(probes.get() + 1);
-                false
-            }
-        ));
-        assert_eq!(probes.get(), 4);
-
-        // A concurrent live `true` probe bumps `generation` so an older in-flight `false`
-        // probe cannot repopulate the cache with a stale unlocked entry.
-        lock_screen_lock_cache(&cache).invalidate();
-        let stale = screen_locked_cached_with(
-            &cache,
-            ttl,
-            || clock.get(),
-            || {
-                assert!(screen_locked_fresh_with(
-                    &cache,
-                    || clock.get(),
-                    || {
-                        probes.set(probes.get() + 1);
-                        true
-                    }
-                ));
-                false
-            },
-        );
-        assert!(!stale);
-        assert_eq!(probes.get(), 5);
-        assert!(lock_screen_lock_cache(&cache).entry.is_none());
-        assert!(screen_locked_cached_with(
-            &cache,
-            ttl,
-            || clock.get(),
-            || {
-                probes.set(probes.get() + 1);
-                true
-            }
-        ));
-        assert_eq!(probes.get(), 6);
-    }
-
-    #[test]
-    fn lock_and_session_resign_notifications_invalidate_without_synthesizing_locked() {
-        use std::cell::Cell;
-
-        assert!(DISTRIBUTED_INVALIDATION_NOTIFICATIONS.contains(&"com.apple.screenIsLocked"));
-        assert!(DISTRIBUTED_INVALIDATION_NOTIFICATIONS.contains(&"com.apple.screenIsUnlocked"));
-        assert!(WORKSPACE_INVALIDATION_NOTIFICATIONS
-            .contains(&"NSWorkspaceSessionDidResignActiveNotification"));
-
-        let cache = Mutex::new(ScreenLockCache::new());
-        lock_screen_lock_cache(&cache).mark_observer_installed();
-        let clock = Cell::new(Instant::now());
-        let probes = Cell::new(0u32);
-        let ttl = Duration::from_secs(60);
-
-        for _notification in [
-            "NSWorkspaceSessionDidResignActiveNotification",
-            "com.apple.screenIsLocked",
-        ] {
-            // Seed a cached unlocked result.
-            let _ = screen_locked_fresh_with(&cache, || clock.get(), || false);
-            assert!(lock_screen_lock_cache(&cache).entry.is_some());
-
-            // Notification handler invalidates instead of writing `true`.
-            lock_screen_lock_cache(&cache).invalidate();
-            assert!(lock_screen_lock_cache(&cache).entry.is_none());
-
-            // When `CGSessionCopyCurrentDictionary` reports unlocked, `screen_locked`
-            // probes live and returns `false` rather than synthesizing `true`.
-            let before = probes.get();
-            assert!(!screen_locked_cached_with(
-                &cache,
-                ttl,
-                || clock.get(),
-                || {
-                    probes.set(probes.get() + 1);
-                    false
-                }
-            ));
-            assert_eq!(probes.get(), before + 1);
-        }
+        let _ = screen_locked_cached_bounded(Duration::from_millis(50));
     }
 
     /// The probe must resolve the `Security` symbol and return a `bool`
@@ -613,5 +655,707 @@ mod tests {
     #[test]
     fn graphic_access_probe_does_not_abort() {
         let _ = has_graphic_access();
+    }
+
+    #[test]
+    fn prewarm_screen_lock_cache_requires_graphic_access_and_observer() {
+        assert!(!prewarm_screen_lock_cache_with(
+            false,
+            || panic!("headless must not install observer"),
+            |_| panic!("headless must not spawn probe"),
+        ));
+        assert!(!prewarm_screen_lock_cache_with(
+            true,
+            || false,
+            |_| panic!("failed observer install must not spawn probe"),
+        ));
+        let order = std::cell::RefCell::new(Vec::new());
+        let mut seen_timeout = None;
+        assert!(prewarm_screen_lock_cache_with(
+            true,
+            || {
+                order.borrow_mut().push("observer");
+                true
+            },
+            |timeout| {
+                order.borrow_mut().push("spawn");
+                seen_timeout = Some(timeout);
+            },
+        ));
+        assert_eq!(order.into_inner(), vec!["observer", "spawn"]);
+        assert_eq!(seen_timeout, Some(SCREEN_LOCK_PREWARM_TIMEOUT));
+    }
+
+    #[test]
+    fn screen_locked_fresh_bounded_handles_headless_zero_timeout_coalescing_and_expiry() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let gate = Arc::new(ScreenLockGate::new());
+        assert_eq!(
+            screen_locked_fresh_bounded_with(&gate, false, 1, Duration::from_secs(1), |_| {
+                panic!("headless must not invoke probe");
+            }),
+            Some(false)
+        );
+        assert_eq!(
+            screen_locked_fresh_bounded_with(&gate, true, 1, Duration::ZERO, |_| {
+                panic!("zero timeout must not invoke probe");
+            }),
+            None
+        );
+        assert_eq!(
+            screen_locked_fresh_bounded_with(&gate, true, 1, Duration::from_secs(2), |_| true),
+            Some(true)
+        );
+        assert_eq!(
+            screen_locked_fresh_bounded_with(&gate, true, 1, Duration::from_secs(2), |_| false),
+            Some(false)
+        );
+
+        // Concurrent healthy callers on the same generation coalesce onto one probe;
+        // a caller on a newer generation fails closed without spawning a second probe;
+        // a short-timeout waiter leaving another waiter active does not stall it.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawns_w = Arc::clone(&spawns);
+        let saw_expired = Arc::new(AtomicBool::new(false));
+        let saw_expired_w = Arc::clone(&saw_expired);
+        let gate_a = Arc::clone(&gate);
+        let leader = std::thread::spawn(move || {
+            screen_locked_fresh_bounded_with(
+                &gate_a,
+                true,
+                7,
+                Duration::from_secs(2),
+                move |expired| {
+                    spawns_w.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    saw_expired_w.store(expired.load(Ordering::Acquire), Ordering::SeqCst);
+                    false
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Newer generation cannot join the pre-invalidation flight and fails closed.
+        let stale_gen =
+            screen_locked_fresh_bounded_with(&gate, true, 8, Duration::from_secs(1), |_| {
+                panic!("stale-generation refusal must not spawn a second probe");
+            });
+        assert_eq!(stale_gen, None);
+
+        // Short-timeout waiter exits cleanly without marking the flight stalled/expired.
+        let short =
+            screen_locked_fresh_bounded_with(&gate, true, 7, Duration::from_millis(5), |_| {
+                panic!("coalesced waiter must not spawn a second probe");
+            });
+        assert_eq!(short, None);
+
+        // Coalesced waiter on the same generation shares the probe and gets the result.
+        let gate_b = Arc::clone(&gate);
+        let joiner = std::thread::spawn(move || {
+            screen_locked_fresh_bounded_with(&gate_b, true, 7, Duration::from_secs(2), |_| {
+                panic!("coalesced waiter must not spawn a second probe");
+            })
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let count = gate
+                .current
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(0, |f| f.state.lock().unwrap().waiters);
+            if count == 2 {
+                break;
+            }
+            assert!(Instant::now() < wait_deadline, "joiner did not attach");
+            std::thread::yield_now();
+        }
+        let _ = release_tx.send(());
+        assert_eq!(leader.join().unwrap(), Some(false));
+        assert_eq!(joiner.join().unwrap(), Some(false));
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert!(!saw_expired.load(Ordering::SeqCst));
+
+        // Once the last waiter times out:
+        // 1. Timeout returns None and expires the worker's timeout flag.
+        // 2. A concurrent second caller fails fast without waiting or spawning.
+        // 3. Once the worker exits, the slot reopens cleanly.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let timed_out_flag = Arc::new(AtomicBool::new(false));
+        let timed_out_worker = Arc::clone(&timed_out_flag);
+        let gate_bg = Arc::clone(&gate);
+        let spawns_w = Arc::clone(&spawns);
+
+        let handle = std::thread::spawn(move || {
+            screen_locked_fresh_bounded_with(
+                &gate_bg,
+                true,
+                7,
+                Duration::from_millis(15),
+                move |expired| {
+                    spawns_w.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    timed_out_worker.store(expired.load(Ordering::Acquire), Ordering::SeqCst);
+                    let _ = done_tx.send(());
+                    true
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(handle.join().unwrap(), None);
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+
+        let fail_fast_started = Instant::now();
+        let second =
+            screen_locked_fresh_bounded_with(&gate, true, 7, Duration::from_secs(2), |_| {
+                panic!("stalled slot must not spawn a second probe");
+            });
+        assert_eq!(second, None);
+        assert!(
+            fail_fast_started.elapsed() < Duration::from_millis(500),
+            "stalled slot must fail fast instead of waiting"
+        );
+
+        let _ = release_tx.send(());
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(timed_out_flag.load(Ordering::SeqCst));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while gate.is_in_flight() {
+            assert!(Instant::now() < deadline, "gate did not reopen");
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            screen_locked_fresh_bounded_with(&gate, true, 7, Duration::from_secs(2), |_| false),
+            Some(false)
+        );
+    }
+
+    fn run_cached_bounded_probe<N, I, F>(
+        cache: &Arc<EventCache<()>>,
+        gate: &Arc<ScreenLockGate>,
+        ttl: Duration,
+        timeout: Duration,
+        now: N,
+        install_observer: I,
+        probe: F,
+    ) -> Option<bool>
+    where
+        N: Fn() -> Instant + Send + Sync + Clone + 'static,
+        I: FnOnce() -> bool,
+        F: FnOnce() -> bool + Send + 'static,
+    {
+        let now_fast = now.clone();
+        screen_locked_cached_bounded_with(
+            cache,
+            ttl,
+            timeout,
+            now_fast,
+            install_observer,
+            move |budget| {
+                let generation = cache.generation();
+                let worker_cache = Arc::clone(cache);
+                screen_locked_fresh_bounded_with(gate, true, generation, budget, move |expired| {
+                    let in_time = || !expired.load(Ordering::Acquire);
+                    worker_cache
+                        .refresh_if_with(now, in_time, move || (!probe()).then_some(()))
+                        .is_none()
+                })
+            },
+        )
+    }
+
+    #[test]
+    fn screen_locked_cached_bounded_hits_invalidates_never_caches_true_and_blocks_stale_writeback()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let global_gen_before = UNLOCKED.generation();
+        handle_screen_lock_invalidation();
+        let global_gen_after = UNLOCKED.generation();
+        assert!(
+            global_gen_after.wrapping_sub(global_gen_before) >= 1,
+            "handle_screen_lock_invalidation must bump generation"
+        );
+
+        let cache = Arc::new(EventCache::new());
+        let gate = Arc::new(ScreenLockGate::new());
+        let t0 = Instant::now();
+        let clock = Arc::new(Mutex::new(t0));
+        let now = {
+            let clock = Arc::clone(&clock);
+            move || *clock.lock().unwrap()
+        };
+        let ttl = Duration::from_secs(300);
+        let probes = Arc::new(AtomicUsize::new(0));
+        let installs = Arc::new(AtomicUsize::new(0));
+
+        // Zero timeout on a cold cache fails closed without installing or probing.
+        assert_eq!(
+            run_cached_bounded_probe(
+                &cache,
+                &gate,
+                ttl,
+                Duration::ZERO,
+                now.clone(),
+                || panic!("zero-timeout miss must not install observer"),
+                || panic!("zero-timeout miss must not invoke probe"),
+            ),
+            None
+        );
+
+        // While observer is not installed, unlocked reads do not populate cache.
+        for _ in 0..2 {
+            let probes_w = Arc::clone(&probes);
+            let installs_c = Arc::clone(&installs);
+            assert_eq!(
+                run_cached_bounded_probe(
+                    &cache,
+                    &gate,
+                    ttl,
+                    Duration::from_secs(2),
+                    now.clone(),
+                    move || {
+                        installs_c.fetch_add(1, Ordering::SeqCst);
+                        false
+                    },
+                    move || {
+                        probes_w.fetch_add(1, Ordering::SeqCst);
+                        false
+                    },
+                ),
+                Some(false)
+            );
+        }
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert_eq!(installs.load(Ordering::SeqCst), 2);
+        assert!(cache.kept().is_none());
+
+        // Once observer is installed, first unlocked miss populates the cache.
+        cache.observe();
+        {
+            let probes_w = Arc::clone(&probes);
+            let installs_c = Arc::clone(&installs);
+            assert_eq!(
+                run_cached_bounded_probe(
+                    &cache,
+                    &gate,
+                    ttl,
+                    Duration::from_secs(2),
+                    now.clone(),
+                    move || {
+                        installs_c.fetch_add(1, Ordering::SeqCst);
+                        true
+                    },
+                    move || {
+                        probes_w.fetch_add(1, Ordering::SeqCst);
+                        false
+                    },
+                ),
+                Some(false)
+            );
+        }
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+        assert_eq!(cache.kept(), Some(((), t0)));
+
+        // Warm hit within TTL returns Some(false) with zero observer/probe calls,
+        // even when the caller has zero remaining budget.
+        *clock.lock().unwrap() = t0 + ttl - Duration::from_secs(1);
+        assert_eq!(
+            run_cached_bounded_probe(
+                &cache,
+                &gate,
+                ttl,
+                Duration::ZERO,
+                now.clone(),
+                || panic!("warm hit must not call install_observer"),
+                || panic!("warm hit must not invoke probe"),
+            ),
+            Some(false)
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+
+        // Lock notification invalidation clears the cached entry, bumps generation,
+        // and clears primed key windows.
+        let primed_before = crate::input::skylight::thread_primed_invalidations_for_test();
+        let gen_before = cache.generation();
+        handle_screen_lock_invalidation_on(&cache);
+        assert!(cache.kept().is_none());
+        assert_eq!(cache.generation(), gen_before.wrapping_add(1));
+        assert_eq!(
+            crate::input::skylight::thread_primed_invalidations_for_test(),
+            primed_before + 1
+        );
+
+        {
+            let probes_w = Arc::clone(&probes);
+            assert_eq!(
+                run_cached_bounded_probe(
+                    &cache,
+                    &gate,
+                    ttl,
+                    Duration::from_secs(2),
+                    now.clone(),
+                    || true,
+                    move || {
+                        probes_w.fetch_add(1, Ordering::SeqCst);
+                        false
+                    },
+                ),
+                Some(false)
+            );
+        }
+        assert_eq!(probes.load(Ordering::SeqCst), 4);
+
+        // TTL expiry triggers a fresh bounded probe; `Some(true)` is never cached.
+        let after_inval = *clock.lock().unwrap();
+        *clock.lock().unwrap() = after_inval + ttl;
+        {
+            let probes_w = Arc::clone(&probes);
+            assert_eq!(
+                run_cached_bounded_probe(
+                    &cache,
+                    &gate,
+                    ttl,
+                    Duration::from_secs(2),
+                    now.clone(),
+                    || true,
+                    move || {
+                        probes_w.fetch_add(1, Ordering::SeqCst);
+                        true
+                    },
+                ),
+                Some(true)
+            );
+        }
+        assert_eq!(probes.load(Ordering::SeqCst), 5);
+        assert!(cache.kept().is_none());
+
+        // Generation bump mid-flight blocks stale `false` writeback.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let cache_bg = Arc::clone(&cache);
+        let gate_bg = Arc::clone(&gate);
+        let now_bg = now.clone();
+        let probes_w = Arc::clone(&probes);
+        let handle = std::thread::spawn(move || {
+            run_cached_bounded_probe(
+                &cache_bg,
+                &gate_bg,
+                ttl,
+                Duration::from_secs(2),
+                now_bg,
+                || true,
+                move || {
+                    probes_w.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    false
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        cache.invalidate();
+        let _ = release_tx.send(());
+        assert_eq!(handle.join().unwrap(), Some(false));
+        assert_eq!(probes.load(Ordering::SeqCst), 6);
+        assert!(
+            cache.kept().is_none(),
+            "stale false probe after generation bump must not populate cache"
+        );
+    }
+
+    #[test]
+    fn screen_locked_cached_bounded_times_out_and_coalesces_concurrent_misses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let cache = Arc::new(EventCache::new());
+        cache.observe();
+        let gate = Arc::new(ScreenLockGate::new());
+        let t0 = Instant::now();
+        let now = move || t0;
+        let ttl = Duration::from_secs(300);
+        let spawns = Arc::new(AtomicUsize::new(0));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let cache_a = Arc::clone(&cache);
+        let gate_a = Arc::clone(&gate);
+        let spawns_a = Arc::clone(&spawns);
+        let leader = std::thread::spawn(move || {
+            run_cached_bounded_probe(
+                &cache_a,
+                &gate_a,
+                ttl,
+                Duration::from_secs(2),
+                now,
+                || true,
+                move || {
+                    spawns_a.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    false
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let cache_b = Arc::clone(&cache);
+        let gate_b = Arc::clone(&gate);
+        let joiner = std::thread::spawn(move || {
+            run_cached_bounded_probe(
+                &cache_b,
+                &gate_b,
+                ttl,
+                Duration::from_secs(2),
+                now,
+                || true,
+                || panic!("coalesced concurrent miss must not spawn a second probe"),
+            )
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let count = gate
+                .current
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(0, |f| f.state.lock().unwrap().waiters);
+            if count == 2 {
+                break;
+            }
+            assert!(Instant::now() < wait_deadline, "joiner did not attach");
+            std::thread::yield_now();
+        }
+        let _ = release_tx.send(());
+        assert_eq!(leader.join().unwrap(), Some(false));
+        assert_eq!(joiner.join().unwrap(), Some(false));
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+        // Cold miss blocking past timeout returns None, fails fast while stalled,
+        // and does not write back stale `false`.
+        cache.invalidate();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let cache_bg = Arc::clone(&cache);
+        let gate_bg = Arc::clone(&gate);
+        let spawns_bg = Arc::clone(&spawns);
+        let caller = std::thread::spawn(move || {
+            run_cached_bounded_probe(
+                &cache_bg,
+                &gate_bg,
+                ttl,
+                Duration::from_millis(15),
+                now,
+                || true,
+                move || {
+                    spawns_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    let _ = done_tx.send(());
+                    false
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(caller.join().unwrap(), None);
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            run_cached_bounded_probe(
+                &cache,
+                &gate,
+                ttl,
+                Duration::from_secs(2),
+                now,
+                || true,
+                || panic!("stalled gate must fail fast without spawning a probe"),
+            ),
+            None
+        );
+        let _ = release_tx.send(());
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while gate.is_in_flight() {
+            assert!(Instant::now() < deadline, "gate did not reopen");
+            std::thread::yield_now();
+        }
+        assert!(cache.kept().is_none());
+    }
+
+    #[test]
+    fn screen_locked_if_cached_and_sleep_wake_notifications() {
+        assert!(DISTRIBUTED_INVALIDATION_NOTIFICATIONS.contains(&"com.apple.screenIsLocked"));
+        assert!(DISTRIBUTED_INVALIDATION_NOTIFICATIONS.contains(&"com.apple.screenIsUnlocked"));
+        assert!(WORKSPACE_INVALIDATION_NOTIFICATIONS
+            .contains(&"NSWorkspaceSessionDidResignActiveNotification"));
+        assert!(WORKSPACE_INVALIDATION_NOTIFICATIONS
+            .contains(&"NSWorkspaceScreensDidSleepNotification"));
+        assert!(
+            WORKSPACE_INVALIDATION_NOTIFICATIONS.contains(&"NSWorkspaceScreensDidWakeNotification")
+        );
+        assert!(WORKSPACE_INVALIDATION_NOTIFICATIONS.contains(&"NSWorkspaceWillSleepNotification"));
+        assert!(WORKSPACE_INVALIDATION_NOTIFICATIONS.contains(&"NSWorkspaceDidWakeNotification"));
+
+        let cache = EventCache::new();
+        let t0 = Instant::now();
+        let ttl = SCREEN_LOCK_CACHE_TTL;
+        assert_eq!(screen_locked_if_cached_with(&cache, ttl, || t0), None);
+        cache.seed_for_test(false, Some(((), t0)));
+        assert_eq!(
+            screen_locked_if_cached_with(&cache, ttl, || t0 + Duration::from_secs(10)),
+            None
+        );
+        cache.seed_for_test(true, Some(((), t0)));
+        assert_eq!(
+            screen_locked_if_cached_with(&cache, ttl, || t0 + Duration::from_secs(299)),
+            Some(false)
+        );
+        assert_eq!(screen_locked_if_cached_with(&cache, ttl, || t0 + ttl), None);
+        cache.seed_for_test(true, Some(((), t0 + Duration::from_secs(1))));
+        assert_eq!(screen_locked_if_cached_with(&cache, ttl, || t0), None);
+    }
+
+    #[test]
+    fn refresh_screen_lock_cache_if_expired_is_non_blocking_and_single_flight() {
+        let cache = EventCache::new();
+        let flag = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(300);
+
+        // Fresh entry skips all checks and never spawns.
+        cache.seed_for_test(true, Some(((), t0)));
+        assert!(!refresh_screen_lock_cache_if_expired_with(
+            &cache,
+            ttl,
+            || t0 + Duration::from_secs(299),
+            false,
+            &flag,
+            || panic!("fresh cache must not query graphic access"),
+            || panic!("fresh cache must not install observer"),
+            |_| panic!("fresh cache must not spawn refresh"),
+        ));
+
+        // Expired entry while gate is already in flight does not spawn.
+        assert!(!refresh_screen_lock_cache_if_expired_with(
+            &cache,
+            ttl,
+            || t0 + ttl,
+            true,
+            &flag,
+            || panic!("in-flight gate must not query graphic access"),
+            || panic!("in-flight gate must not install observer"),
+            |_| panic!("in-flight gate must not spawn refresh"),
+        ));
+
+        // Headless and failed observer install do not spawn.
+        assert!(!refresh_screen_lock_cache_if_expired_with(
+            &cache,
+            ttl,
+            || t0 + ttl,
+            false,
+            &flag,
+            || false,
+            || panic!("headless must not install observer"),
+            |_| panic!("headless must not spawn"),
+        ));
+        assert!(!refresh_screen_lock_cache_if_expired_with(
+            &cache,
+            ttl,
+            || t0 + ttl,
+            false,
+            &flag,
+            || true,
+            || false,
+            |_| panic!("failed observer install must not spawn"),
+        ));
+
+        // Spawn failure clears the in-flight flag so a later refresh can retry.
+        assert!(!refresh_screen_lock_cache_if_expired_with(
+            &cache,
+            ttl,
+            || t0 + ttl,
+            false,
+            &flag,
+            || true,
+            || true,
+            |_| false,
+        ));
+        assert!(!flag.load(Ordering::Acquire));
+
+        // Successful trigger spawns once with `SCREEN_LOCK_PREWARM_TIMEOUT` and
+        // deduplicates while `flag` stays set.
+        let mut seen_timeout = None;
+        assert!(refresh_screen_lock_cache_if_expired_with(
+            &cache,
+            ttl,
+            || t0 + ttl,
+            false,
+            &flag,
+            || true,
+            || true,
+            |timeout| {
+                seen_timeout = Some(timeout);
+                true
+            },
+        ));
+        assert_eq!(seen_timeout, Some(SCREEN_LOCK_PREWARM_TIMEOUT));
+        assert!(flag.load(Ordering::Acquire));
+        assert!(!refresh_screen_lock_cache_if_expired_with(
+            &cache,
+            ttl,
+            || t0 + ttl,
+            false,
+            &flag,
+            || true,
+            || true,
+            |_| panic!("duplicate refresh while flag is set must not spawn"),
+        ));
+    }
+
+    #[test]
+    fn jittered_observer_ttl_bounds_and_spread() {
+        use std::collections::HashSet;
+
+        assert_eq!(SCREEN_LOCK_CACHE_TTL, Duration::from_secs(300));
+        let base = SCREEN_LOCK_CACHE_TTL;
+        let lo = Duration::from_secs(255);
+        let hi = Duration::from_secs(345);
+        let mut distinct = HashSet::new();
+        for pid in 1..=256 {
+            let ttl = jittered_observer_ttl_for_pid(base, pid);
+            assert!(
+                (lo..=hi).contains(&ttl),
+                "pid {pid} out of [85%, 115%] range: {ttl:?}"
+            );
+            assert_eq!(ttl, jittered_observer_ttl_for_pid(base, pid));
+            distinct.insert(ttl);
+        }
+        assert!(
+            distinct.len() >= 15,
+            "expected distinct jittered TTLs across consecutive PIDs, got {}",
+            distinct.len()
+        );
+        assert_eq!(
+            jittered_observer_ttl(base),
+            jittered_observer_ttl_for_pid(base, std::process::id())
+        );
+        assert_eq!(
+            jittered_observer_ttl_for_pid(Duration::ZERO, 42),
+            Duration::ZERO
+        );
+        assert_eq!(
+            jittered_observer_ttl_for_pid(Duration::MAX, 42),
+            Duration::MAX
+        );
     }
 }

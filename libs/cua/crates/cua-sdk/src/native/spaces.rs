@@ -151,6 +151,7 @@ pub const SPACES_TOOL_METHODS: &[(&str, &str)] = &[
     ("cloud_add_host", "Spaces.cloud_add_host"),
     ("cloud_remove_host", "Spaces.cloud_remove_host"),
     ("cloud_budget", "Spaces.cloud_budget"),
+    ("cloud_budget_set", "Spaces.cloud_budget"),
     ("cloud_reconcile", "Spaces.cloud_reconcile"),
     ("prewarm", "Spaces.prewarm"),
     ("prewarm_list", "Spaces.prewarms"),
@@ -3104,6 +3105,42 @@ fn refused(e: cua_spaces::Error) -> CuaError {
     }
 }
 
+/// Asks the daemon where `service` of `space` is, with the token it takes
+/// now: a handle outlives the run of the Space a token is good for.
+fn daemon_service(
+    daemon: DaemonClient,
+    space: String,
+    service: String,
+) -> cua_spaces::IssueEndpoint {
+    Arc::new(move || {
+        let (daemon, space, service) = (daemon.clone(), space.clone(), service.clone());
+        Box::pin(async move {
+            let failed = |e: String| cua_spaces::Error::Mcp(format!("service {service:?}: {e}"));
+            let r = daemon
+                .spaces()
+                .connect_space(dpb::ConnectSpaceRequest { space })
+                .await
+                .map_err(|e| failed(e.message().into()))?
+                .into_inner();
+            let svc = r
+                .services
+                .into_iter()
+                .find(|s| s.name == service)
+                .ok_or_else(|| failed("the Space does not declare it any more".into()))?;
+            // A daemon from before service tokens takes its own bearer.
+            let token = if svc.token.is_empty() {
+                r.token
+            } else {
+                svc.token
+            };
+            Ok(cua_sandbox_core::ServiceEndpoint {
+                url: svc.url,
+                headers: vec![("authorization".into(), format!("Bearer {token}"))],
+            })
+        })
+    })
+}
+
 fn daemon_err(s: tonic::Status) -> CuaError {
     cua_daemon_core::client::status_error(s).into()
 }
@@ -3308,6 +3345,13 @@ impl Host {
     }
 
     async fn tool(&self, name: &str, arguments: Value) -> Result<ToolOut> {
+        // A coding agent's shell is known here, in the process that calls,
+        // and not in the daemon.
+        if cua_spaces::contract::canonical(name) == "cloud_budget_set" {
+            cua_spaces::elastic::refuse_budget_change_by_agent(
+                cua_sandbox_core::byoc::caller_agent().as_deref(),
+            )?;
+        }
         match self {
             Host::Embedded(spaces) => {
                 let o = match cua_spaces::agents::keys::is_app_method(name) {
@@ -3659,15 +3703,11 @@ impl Host {
                     .services
                     .iter()
                     .map(|svc| {
+                        let source = daemon_service(d.clone(), record.id.clone(), svc.name.clone());
                         (
                             svc.name.clone(),
                             cua_spaces::SpaceService {
-                                source: cua_spaces::ServiceSource::Url(
-                                    cua_sandbox_core::ServiceEndpoint {
-                                        url: svc.url.clone(),
-                                        headers: bearer.clone(),
-                                    },
-                                ),
+                                source: cua_spaces::ServiceSource::Issued(source),
                                 mcp_path: svc.mcp_path.clone(),
                             },
                         )
@@ -4498,6 +4538,9 @@ impl Spaces {
                             region: text(&options.region),
                             tree: None,
                             relay: None,
+                            // Only a host create for another account sets these.
+                            create_new: false,
+                            public_image: false,
                         })
                         .await?;
                     if options.children == Some(true)
@@ -6069,6 +6112,7 @@ impl Space {
                         subdir,
                         respect_ignore_files: options.respect_ignore_files,
                         conflict,
+                        ..Default::default()
                     },
                 )
                 .await?,

@@ -10,6 +10,7 @@
 use crate::{
     client::SpacesdClient,
     error::{Error, ErrorDetails, Result},
+    host_path::{new_host_file_under, publish_new},
     process::duration_pb,
     transport::Transport,
 };
@@ -536,10 +537,13 @@ impl SpacesdClient {
         Ok(buf)
     }
 
-    /// Downloads `path` to a local file. The bytes land in a fresh temp file
+    /// Downloads `path` to the exact local file named, replacing it. For a
+    /// name that came from the guest use [`SpacesdClient::download_under`],
+    /// which checks it and never replaces. The bytes land in a fresh temp file
     /// next to `local` that is renamed over it only once the whole download
     /// verified, so a failed or interrupted download leaves any existing
-    /// `local` untouched.
+    /// `local` untouched. On Unix a file it replaces keeps its permission
+    /// bits; a new one is readable by its owner only (0600).
     pub async fn download_to_file(
         &self,
         path: &str,
@@ -550,6 +554,8 @@ impl SpacesdClient {
         let written = async {
             let res = self.download_with(path, options, &mut f).await?;
             f.flush().await?;
+            #[cfg(unix)]
+            keep_permissions(&f, local).await?;
             f.sync_all().await?;
             drop(f);
             tokio::fs::rename(&tmp, local).await?;
@@ -559,6 +565,35 @@ impl SpacesdClient {
         if written.is_err() {
             let _ = tokio::fs::remove_file(&tmp).await;
         }
+        written
+    }
+
+    /// Downloads `path` to the new file `rel` (`/`-separated) under the
+    /// existing host folder `root`, creating the folders between them. `rel`
+    /// may come from the guest: a name that is not a plain file name on every
+    /// host is refused ([`crate::check_host_relative_path`]), a symlink below
+    /// `root` is never followed and an existing file is never replaced. The
+    /// file appears only once the whole download verified, readable by its
+    /// owner only (0600) on Unix.
+    pub async fn download_under(
+        &self,
+        path: &str,
+        root: &Path,
+        rel: &str,
+        options: DownloadOptions,
+    ) -> Result<DownloadResult> {
+        let local = new_host_file_under(root, rel).await?;
+        let (tmp, mut f) = create_download_temp(&local).await?;
+        let written = async {
+            let res = self.download_with(path, options, &mut f).await?;
+            f.flush().await?;
+            f.sync_all().await?;
+            drop(f);
+            publish_new(&tmp, &local).await?;
+            Ok::<_, Error>(res)
+        }
+        .await;
+        let _ = tokio::fs::remove_file(&tmp).await;
         written
     }
 
@@ -895,26 +930,61 @@ impl SpacesdClient {
     }
 }
 
+/// Creates `path` exclusively (never an existing file or symlink). On Unix
+/// only its owner can open it, from the moment it exists.
+pub(crate) async fn create_private(path: &Path) -> std::io::Result<tokio::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path).await
+}
+
+/// Gives the finished download `f` the permission bits of the regular file at
+/// `local` it is about to replace. Nothing there, or a symlink (the rename
+/// replaces the link, not its target), leaves `f` private. Set-id bits are not
+/// carried over to new contents.
+#[cfg(unix)]
+async fn keep_permissions(f: &tokio::fs::File, local: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let old = match tokio::fs::symlink_metadata(local).await {
+        Ok(old) if old.is_file() => old,
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut mode = old.permissions().mode() & 0o777;
+    // Group bits are meant for the old file's group, not for whichever one
+    // the new file got.
+    if f.metadata().await?.gid() != old.gid() {
+        let file = f.try_clone().await?.into_std().await;
+        let gid = old.gid();
+        let moved =
+            tokio::task::spawn_blocking(move || std::os::unix::fs::fchown(&file, None, Some(gid)))
+                .await
+                .map_err(std::io::Error::other)?;
+        if moved.is_err() {
+            mode &= !0o070;
+        }
+    }
+    f.set_permissions(std::fs::Permissions::from_mode(mode))
+        .await?;
+    Ok(())
+}
+
 /// A fresh, exclusively created temp file beside `local` (never an existing
-/// file or symlink) for [`SpacesdClient::download_to_file`] to fill.
+/// file or symlink) for a download to fill.
 async fn create_download_temp(local: &Path) -> Result<(PathBuf, tokio::fs::File)> {
     let dir = match local.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    let name = local
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download".into());
     let mut last = None;
     for _ in 0..16 {
-        let tmp = dir.join(format!(".{name}.{:016x}.part", rand::random::<u64>()));
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .await
-        {
+        // Not named after `local`: a name near the filesystem's limit leaves
+        // no room for a suffix.
+        let tmp = dir.join(format!(".cua-dl-{:016x}.part", rand::random::<u64>()));
+        match create_private(&tmp).await {
             Ok(f) => return Ok((tmp, f)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
             Err(e) => return Err(e.into()),
@@ -978,5 +1048,47 @@ fn verify(expected: &str, actual: &str) -> Result<()> {
             expected: expected.to_string(),
             actual: actual.to_string(),
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn mode(path: &Path) -> u32 {
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        meta.permissions().mode() & 0o7777
+    }
+
+    #[tokio::test]
+    async fn a_download_temp_file_is_private_from_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tmp, _f) = create_download_temp(&dir.path().join("out")).await.unwrap();
+        assert_eq!(mode(&tmp), 0o600);
+    }
+
+    #[tokio::test]
+    async fn only_a_replaced_regular_file_passes_its_mode_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("out");
+        let link = dir.path().join("link");
+        std::fs::write(&local, "old").unwrap();
+        std::os::unix::fs::symlink(&local, &link).unwrap();
+        for (old, new) in [
+            (0o600, 0o600),
+            (0o755, 0o755),
+            (0o444, 0o444),
+            (0o4755, 0o755),
+        ] {
+            std::fs::set_permissions(&local, std::fs::Permissions::from_mode(old)).unwrap();
+            let (tmp, f) = create_download_temp(&local).await.unwrap();
+            for other in [&link, &dir.path().join("missing"), &dir.path().into()] {
+                keep_permissions(&f, other).await.unwrap();
+                assert_eq!(mode(&tmp), 0o600, "{other:?}");
+            }
+            keep_permissions(&f, &local).await.unwrap();
+            assert_eq!(mode(&tmp), new, "{old:o}");
+        }
     }
 }

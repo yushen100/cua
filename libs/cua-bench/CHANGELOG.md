@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.4.54](https://github.com/trycua/cua/compare/bench-v0.4.53...bench-v0.4.54) (2026-12-28)
+
+
+### Bug Fixes
+
+* **images:** remove the deprecated XFCE and Kasm images ([#10828](https://github.com/trycua/cua/issues/10828)) ([13837dd](https://github.com/trycua/cua/commit/13837dd7cf86d8e242e9f80d66132dd913effdec))
+
+## [0.4.53](https://github.com/trycua/cua/compare/bench-v0.4.52...bench-v0.4.53) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-bench:** harden KiCad submission packaging, run process cleanup, calibration, and remote sync ([#10811](https://github.com/trycua/cua/issues/10811)) ([3b2f6ae](https://github.com/trycua/cua/commit/3b2f6ae7ea634e25c4d1e204c167407a8581e427))
+
+## [0.4.52](https://github.com/trycua/cua/compare/bench-v0.4.51...bench-v0.4.52) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-bench:** bind WinArena QEMU QMP to private UNIX socket ([#10799](https://github.com/trycua/cua/issues/10799)) ([4c159f5](https://github.com/trycua/cua/commit/4c159f5eee8d955dee128c2bbdea3a2aca2d5350))
+* **cua-bench:** harden dataset registry pinning, WinArena container defaults, and trace server access ([#10808](https://github.com/trycua/cua/issues/10808)) ([aa3b268](https://github.com/trycua/cua/commit/aa3b268475c96d1f0ea368e04af81f7d8a3711e1))
+
+## [0.4.51](https://github.com/trycua/cua/compare/bench-v0.4.50...bench-v0.4.51) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.87 ([#10568](https://github.com/trycua/cua/issues/10568)) ([0209b7a](https://github.com/trycua/cua/commit/0209b7af8bb8c1fa4f62a39f3369496a82b5fdd3))
+
 ## [0.4.50](https://github.com/trycua/cua/compare/bench-v0.4.49...bench-v0.4.50) (2026-12-25)
 
 

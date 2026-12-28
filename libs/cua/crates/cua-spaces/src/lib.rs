@@ -82,6 +82,7 @@ pub mod groups;
 pub mod host_jobs;
 pub mod host_spaces;
 pub mod id;
+pub mod instance;
 pub mod keep;
 pub mod lifetimes;
 pub mod list_watch;
@@ -189,7 +190,8 @@ pub use relay::{RelayAccount, RelayMachine};
 pub use route::{ChannelRoute, Transport};
 pub use sharing::{BulkResult, SpaceSharing, TeamShare};
 pub use space::{
-    SPACESD_FEATURE, ServiceSource, Space, SpaceInfo, SpacePower, SpaceResize, SpaceService,
+    IssueEndpoint, SPACESD_FEATURE, ServiceSource, Space, SpaceInfo, SpacePower, SpaceResize,
+    SpaceService,
 };
 pub use spaces::{
     CreatePhase, CreateProgress, DEFAULT_PROBE_TIMEOUT, PendingSpace, ProgressSink,

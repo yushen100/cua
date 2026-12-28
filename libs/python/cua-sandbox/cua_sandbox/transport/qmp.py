@@ -19,11 +19,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import struct
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from cua_sandbox import _qmp
 from cua_sandbox.transport.base import Transport
 
 logger = logging.getLogger(__name__)
@@ -98,6 +101,12 @@ class QMPTransport(Transport):
 
     Provides screenshot, mouse, and keyboard control without any guest agent.
     Shell commands require QEMU Guest Agent (virtio-serial) in the guest.
+
+    ``qmp_socket`` is the path of the UNIX socket QMP listens on. Without it,
+    ``qmp_port`` is the number the runtime gave the VM (its socket is looked
+    up), or a real TCP port. Do not open QMP on TCP for a guest you do not
+    trust: with user-mode networking the guest reaches the host's loopback,
+    and QMP can run commands on the host.
     """
 
     def __init__(
@@ -105,6 +114,7 @@ class QMPTransport(Transport):
         qmp_host: str = "127.0.0.1",
         qmp_port: int = 4444,
         *,
+        qmp_socket: Optional[str | Path] = None,
         guest_agent_port: Optional[int] = None,
         screen_width: int = 1280,
         screen_height: int = 720,
@@ -112,6 +122,8 @@ class QMPTransport(Transport):
     ):
         self._host = qmp_host
         self._port = qmp_port
+        # A sandbox's number is looked up once: after the VM stops, it is just a free TCP port.
+        self._socket = qmp_socket or _qmp.local_socket(qmp_host, qmp_port)
         self._ga_port = guest_agent_port
         self._screen_w = screen_width
         self._screen_h = screen_height
@@ -123,12 +135,15 @@ class QMPTransport(Transport):
     # ── Connection lifecycle ──────────────────────────────────────────────
 
     async def connect(self) -> None:
-        self._reader, self._writer = await asyncio.open_connection(self._host, self._port)
-        # QMP greeting — read and discard
-        await self._read_response()
+        if self._socket is not None:
+            reader, writer = await _qmp.open_connection(self._socket)
+        else:
+            reader, writer = await _qmp.open_port(self._host, self._port, remote=True)
+        await _qmp.read_greeting(reader, writer, timeout=10)
+        self._reader, self._writer = reader, writer
         # Negotiate capabilities
         await self._execute("qmp_capabilities")
-        logger.info(f"QMP connected to {self._host}:{self._port}")
+        logger.info(f"QMP connected to {self._socket or f'{self._host}:{self._port}'}")
 
     async def disconnect(self) -> None:
         if self._writer:
@@ -299,18 +314,44 @@ class QMPTransport(Transport):
             )
 
     async def _drag(
-        self, start_x: int, start_y: int, end_x: int, end_y: int, button: str = "left", **_: Any
+        self,
+        path: Optional[Sequence[Sequence[int | float]]] = None,
+        start_x: Optional[int | float] = None,
+        start_y: Optional[int | float] = None,
+        end_x: Optional[int | float] = None,
+        end_y: Optional[int | float] = None,
+        button: str = "left",
+        **_: Any,
     ) -> None:
-        await self._mouse_down(start_x, start_y, button)
-        await asyncio.sleep(0.05)
-        # Interpolate a few intermediate points for smoother drag
-        steps = 10
-        for i in range(1, steps + 1):
-            ix = start_x + (end_x - start_x) * i // steps
-            iy = start_y + (end_y - start_y) * i // steps
-            await self._mouse_move(ix, iy)
-            await asyncio.sleep(0.01)
-        await self._mouse_up(end_x, end_y, button)
+        """Press at the first point, move through each segment, and release at the last.
+
+        Accepts ``path`` (the sequence of ``(x, y)`` waypoints sent by ``Mouse.drag``)
+        or legacy ``start_x``/``start_y``/``end_x``/``end_y`` coordinates when ``path``
+        is omitted.
+        """
+        points = _normalize_drag_path(path, start_x, start_y, end_x, end_y)
+        sx, sy = points[0]
+        ex, ey = points[-1]
+        await self._mouse_down(sx, sy, button)
+        last_x, last_y = sx, sy
+        try:
+            await asyncio.sleep(0.05)
+            # Interpolate a few intermediate points per segment for smoother drag
+            steps = 10
+            for (x0, y0), (x1, y1) in zip(points, points[1:]):
+                for i in range(1, steps + 1):
+                    ix = x0 + (x1 - x0) * i // steps
+                    iy = y0 + (y1 - y0) * i // steps
+                    await self._mouse_move(ix, iy)
+                    last_x, last_y = ix, iy
+                    await asyncio.sleep(0.01)
+        except BaseException:
+            try:
+                await self._mouse_up(last_x, last_y, button)
+            except Exception:
+                logger.debug("QMP: best-effort mouse_up during drag cleanup failed", exc_info=True)
+            raise
+        await self._mouse_up(ex, ey, button)
 
     # ── Keyboard actions ──────────────────────────────────────────────────
 
@@ -470,9 +511,64 @@ def _ppm_to_png(ppm_data: bytes) -> bytes:
 # ── Helpers ───────────────────────────────────────────────────────────────
 
 
-def _abs_coord(pixel: int, screen_max: int) -> int:
+def _coerce_coord(value: Any, label: str) -> int:
+    """Validate and coerce a numeric drag coordinate to an int."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"Invalid drag {label}: expected a finite number, got {value!r}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"Invalid drag {label}: expected a finite number, got {value!r}")
+    return int(round(value))
+
+
+def _normalize_drag_path(
+    path: Optional[Sequence[Sequence[int | float]]],
+    start_x: Optional[int | float],
+    start_y: Optional[int | float],
+    end_x: Optional[int | float],
+    end_y: Optional[int | float],
+) -> List[Tuple[int, int]]:
+    """Validate and normalize drag waypoints into integer ``(x, y)`` pairs."""
+    legacy = (start_x, start_y, end_x, end_y)
+    if path is None:
+        if any(v is None for v in legacy):
+            raise ValueError("drag requires 'path' or all four of start_x, start_y, end_x, end_y")
+        return [
+            (_coerce_coord(start_x, "start_x"), _coerce_coord(start_y, "start_y")),
+            (_coerce_coord(end_x, "end_x"), _coerce_coord(end_y, "end_y")),
+        ]
+    if any(v is not None for v in legacy):
+        raise ValueError(
+            "drag cannot mix 'path' with legacy start_x/start_y/end_x/end_y coordinates"
+        )
+    if not isinstance(path, Sequence) or isinstance(path, (str, bytes, bytearray)):
+        raise ValueError(
+            f"Invalid drag path: expected a sequence of (x, y) points, got {type(path).__name__}"
+        )
+    if len(path) < 2:
+        raise ValueError("drag requires at least 2 points in 'path'")
+    points: List[Tuple[int, int]] = []
+    for idx, point in enumerate(path):
+        if (
+            not isinstance(point, Sequence)
+            or isinstance(point, (str, bytes, bytearray))
+            or len(point) != 2
+        ):
+            raise ValueError(
+                f"Invalid drag point at index {idx}: expected a 2-element (x, y) sequence, "
+                f"got {point!r}"
+            )
+        points.append(
+            (
+                _coerce_coord(point[0], f"path[{idx}][0]"),
+                _coerce_coord(point[1], f"path[{idx}][1]"),
+            )
+        )
+    return points
+
+
+def _abs_coord(pixel: int | float, screen_max: int) -> int:
     """Convert pixel coordinate to QMP absolute input value (0–32767)."""
-    return max(0, min(32767, pixel * 32767 // max(screen_max, 1)))
+    return max(0, min(32767, int(pixel * 32767 // max(screen_max, 1))))
 
 
 def _qmp_btn(idx: int) -> str:

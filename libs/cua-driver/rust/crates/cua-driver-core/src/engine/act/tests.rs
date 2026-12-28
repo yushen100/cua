@@ -1,0 +1,911 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! The order of the native steps, on the desktop that isn't there.
+
+use super::*;
+use crate::{
+    action_record::{ActionEffect, ActionTransport, ActualDelivery, EvidenceKind},
+    command::Call,
+    command::DeliveryMode,
+    element_token::ResolvedElement,
+    engine::observe::window::tests::{Desktop as Screen, Fake},
+    os_backend::*,
+};
+use async_trait::async_trait;
+use serde_json::json;
+use std::sync::{Arc, Mutex};
+
+type Os = Fake<'l'>;
+type Log = Arc<Mutex<Vec<String>>>;
+
+/// What the fake desktop does with input.
+#[derive(Default)]
+pub(crate) struct Acts {
+    log: Log,
+    /// Accessibility does it by itself.
+    a11y: bool,
+    /// A control with no spatial bounds can still accept an AT-SPI action.
+    pub(crate) semantic_click: Option<ActualDelivery>,
+    /// Even a foreground call reaches the target from behind.
+    behind: bool,
+    /// The input itself fails.
+    fails: bool,
+    /// `acquire_foreground` returns this refusal detail.
+    front_refused: Option<&'static str>,
+    /// Direct foreground writes ask core to focus the control afterwards.
+    focus_written: bool,
+    /// `control_focus` returns this refusal detail.
+    focus_refused: Option<&'static str>,
+    /// `Foreground::after` verifies it runs on the blocking `in_turn` thread
+    /// where `block_on` is legal, never on the caller's tokio worker thread.
+    after_blocks_on_runtime: bool,
+    field: Mutex<TextField>,
+}
+
+/// A text field that shows what it is typed.
+#[derive(Default)]
+struct TextField {
+    text: String,
+    selected: bool,
+    /// How many of the characters it takes.
+    takes: usize,
+    /// It does not say what it holds.
+    silent: bool,
+    /// Its value can be written after all.
+    written: bool,
+    /// It accepts a written value and keeps its own.
+    stubborn: bool,
+    /// Direct writes return `Written::Done` instead of `Written::Accepted`.
+    done: bool,
+    /// Preset `committed` verdict on a direct write.
+    committed: Option<cua_driver_contract::ActionCommit>,
+}
+
+pub(crate) struct Guard {
+    log: Log,
+    acquired_on: std::thread::ThreadId,
+    after_blocks_on_runtime: bool,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.log.lock().unwrap().push("give back".to_owned());
+    }
+}
+
+impl Foreground for Guard {
+    fn after(&self) -> AfterRelease {
+        let log = self.log.clone();
+        let acquired_on = self.acquired_on;
+        let check = self.after_blocks_on_runtime;
+        Box::new(move |sent| {
+            if check {
+                // Matches Linux post-release AT-SPI queries: calling `block_on`
+                // on a separate runtime (or the current handle) panics with
+                // "Cannot start a runtime from within a runtime" if `after`
+                // escaped `in_turn` onto a tokio worker thread.
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(async {});
+                tokio::runtime::Handle::current().block_on(async {});
+                assert_eq!(
+                    std::thread::current().id(),
+                    acquired_on,
+                    "Foreground::after must run on the in_turn thread"
+                );
+            }
+            log.lock().unwrap().push("look".to_owned());
+            sent.note("A window opened.")
+        })
+    }
+}
+
+impl Acts {
+    fn say(&self, step: impl Into<String>) {
+        self.log.lock().unwrap().push(step.into());
+    }
+
+    pub fn acquire(&self, front: &str) -> Result<Guard, Refusal> {
+        self.say(format!("take {front}"));
+        if let Some(detail) = self.front_refused {
+            return Err(Refusal::new(RefusalCode::ForegroundUnavailable, detail));
+        }
+        Ok(Guard {
+            log: self.log.clone(),
+            acquired_on: std::thread::current().id(),
+            after_blocks_on_runtime: self.after_blocks_on_runtime,
+        })
+    }
+
+    fn send(&self, step: impl Into<String>, mode: ActualDelivery) -> Sent {
+        self.say(step);
+        let sent = DeliveryOutcome::sent(ActionTransport::LinuxXTest, mode);
+        (!self.fails)
+            .then_some(sent)
+            .ok_or_else(|| Refusal::failed("no pointer"))
+    }
+
+    fn attempt(&self) -> Result<Attempt, Refusal> {
+        if self.a11y {
+            return self
+                .send("a11y", ActualDelivery::Background)
+                .map(Attempt::Done);
+        }
+        self.say("a11y can't");
+        Ok(Attempt::Fallback)
+    }
+}
+
+use ActualDelivery::{Background as Behind, Foreground as Front};
+
+#[async_trait]
+impl<const OS: char, T: Send + Sync + 'static> Perform<T> for Fake<OS> {
+    type Aim = ();
+    async fn aim(&self, _: &Input<Self, T>) -> Result<(), Refusal> {
+        self.0.acts.say("aim");
+        Ok(())
+    }
+    async fn show(&self, _: &Aimed<Self, T>) {
+        self.0.acts.say("show");
+    }
+    fn front(&self, _: &Aimed<Self, T>) -> Option<&'static str> {
+        (!self.0.acts.behind).then_some("window")
+    }
+}
+
+#[async_trait]
+impl<const OS: char> Clicks for Fake<OS> {
+    async fn control_press(&self, _: &mut Aimed<Self, Click>) -> Result<Attempt, Refusal> {
+        if let Some(mode) = self.0.acts.semantic_click {
+            return Ok(Attempt::Done(DeliveryOutcome::sent(
+                ActionTransport::LinuxAtSpiAction,
+                mode,
+            )));
+        }
+        self.0.acts.attempt()
+    }
+    async fn bg_pointer(&self, act: Aimed<Self, Click>) -> Sent {
+        if act.input.action.recorded.is_some() {
+            self.0.acts.say("recorded click");
+        }
+        let step = format!("{} behind", act.input.action.action);
+        self.0.acts.send(step, Behind)
+    }
+    fn fg_pointer(&self, _: &Guard, _: &Aimed<Self, Click>) -> Sent {
+        self.0.acts.send("press in front", Front)
+    }
+}
+
+#[async_trait]
+impl<const OS: char> Hovers for Fake<OS> {
+    async fn bg_hover(&self, _: Aimed<Self, Hover>) -> Sent {
+        self.0.acts.send("hover behind", Behind)
+    }
+}
+
+#[async_trait]
+impl<const OS: char> Drags for Fake<OS> {
+    fn drag_waypoints(&self, act: &Aimed<Self, Drag>) -> Vec<(f64, f64)> {
+        act.input.waypoints(2.0)
+    }
+    async fn bg_drag(&self, _: Aimed<Self, Drag>, path: &DragPath) -> Sent {
+        let points: Vec<_> = path.points().collect();
+        self.0.acts.send(format!("drag behind {points:?}"), Behind)
+    }
+    fn fg_drag(&self, _: &Guard, _: &Aimed<Self, Drag>, path: &DragPath) -> Sent {
+        let points: Vec<_> = path.points().collect();
+        self.0.acts.send(format!("drag in front {points:?}"), Front)
+    }
+}
+
+#[async_trait]
+impl<const OS: char> Scrolls for Fake<OS> {
+    async fn bg_scroll(&self, _: Aimed<Self, Scroll>) -> Sent {
+        self.0.acts.send("scroll behind", Behind)
+    }
+    fn fg_scroll(&self, _: &Guard, _: &Aimed<Self, Scroll>) -> Sent {
+        self.0.acts.send("scroll in front", Front)
+    }
+}
+
+#[async_trait]
+impl<const OS: char> Keys for Fake<OS> {
+    async fn bg_key(&self, _: Aimed<Self, Key>) -> Sent {
+        self.0.acts.send("key behind", Behind)
+    }
+    fn fg_key(&self, _: &Guard, _: &Aimed<Self, Key>) -> Sent {
+        self.0.acts.send("key in front", Front)
+    }
+}
+
+#[async_trait]
+impl<const OS: char> Types for Fake<OS> {
+    async fn control_insert_text(&self, _: &mut Aimed<Self, Text>) -> Result<Attempt, Refusal> {
+        self.0.acts.attempt()
+    }
+    async fn bg_text(&self, _: Aimed<Self, Text>) -> Sent {
+        self.0.acts.send("text behind", Behind)
+    }
+    fn fg_text(&self, _: &Guard, _: &Aimed<Self, Text>) -> Sent {
+        self.0.acts.send("text in front", Front)
+    }
+}
+
+#[async_trait]
+impl<const OS: char> Menus for Fake<OS> {
+    async fn control_menu(&self, _: &Menu) -> Result<Attempt, Refusal> {
+        self.0.acts.attempt()
+    }
+    fn menu_front(&self, _: &Menu) -> Result<&'static str, Refusal> {
+        Ok("menu")
+    }
+    fn fg_menu(&self, _: &Guard, _: &Menu) -> Sent {
+        self.0.acts.send("menu in front", Front)
+    }
+}
+
+/// Announces at once, so that nothing here waits for a silent field.
+struct Now(u32);
+impl SignalToken for Now {
+    fn wait(&mut self, limit: std::time::Duration) {
+        self.0 += 1;
+        if self.0 > 2 {
+            std::thread::sleep(limit);
+        }
+    }
+}
+
+#[async_trait]
+impl<const OS: char> Values for Fake<OS> {
+    async fn control_set_value(&self, act: &mut Aimed<Self, String>) -> Result<Written, Refusal> {
+        let acts = &self.0.acts;
+        if !acts.a11y {
+            return Ok(Written::NeedsTyping);
+        }
+        let mut field = acts.field.lock().unwrap();
+        if !field.stubborn {
+            field.text = act.input.action.clone();
+        }
+        let done = field.done;
+        let committed = field.committed;
+        drop(field);
+        acts.send("a11y", Behind).map(|mut sent| {
+            sent.record.committed = committed;
+            if done {
+                Written::Done(sent)
+            } else {
+                Written::Accepted(sent)
+            }
+        })
+    }
+    type KeyHold = Guard;
+    async fn hold_keys<J>(&self, act: Aimed<Self, String>, job: J) -> Sent
+    where
+        J: FnOnce(&Guard, &Aimed<Self, String>) -> Sent + Send + 'static,
+    {
+        self.0.acts.say("hold keys");
+        job(
+            &Guard {
+                log: self.0.acts.log.clone(),
+                acquired_on: std::thread::current().id(),
+                after_blocks_on_runtime: self.0.acts.after_blocks_on_runtime,
+            },
+            &act,
+        )
+    }
+    fn typed_by(&self, _: &Held<'_, Self>) -> ActionTransport {
+        ActionTransport::LinuxXTest
+    }
+    fn focus_written(&self, _: &Aimed<Self, String>) -> bool {
+        self.0.acts.focus_written
+    }
+    fn control_focus(&self, _: &Held<'_, Self>, _: &Aimed<Self, String>) -> Result<(), Refusal> {
+        self.0.acts.say("focus");
+        if let Some(detail) = self.0.acts.focus_refused {
+            return Err(Refusal::new(RefusalCode::ForegroundUnavailable, detail));
+        }
+        Ok(())
+    }
+    fn control_read_value(&self, _: &Aimed<Self, String>) -> Option<String> {
+        let field = self.0.acts.field.lock().unwrap();
+        (!field.silent).then(|| field.text.clone())
+    }
+    fn watch_value(&self, _: &Aimed<Self, String>) -> impl SignalToken {
+        Now(0)
+    }
+    fn select_value(&self, _: &Held<'_, Self>, _: &Aimed<Self, String>) -> Result<(), Refusal> {
+        self.0.acts.say("select");
+        self.0.acts.field.lock().unwrap().selected = true;
+        Ok(())
+    }
+    fn send_text_chunk(
+        &self,
+        _: &Held<'_, Self>,
+        _: &Aimed<Self, String>,
+        text: &str,
+    ) -> Result<(), Refusal> {
+        self.0.acts.say(format!("type {text}"));
+        let mut field = self.0.acts.field.lock().unwrap();
+        for char in text.chars().take(field.takes) {
+            if std::mem::take(&mut field.selected) {
+                field.text.clear();
+            }
+            field.text.push(char);
+        }
+        field.takes = field.takes.saturating_sub(text.chars().count());
+        Ok(())
+    }
+    fn delete_selection(&self, _: &Held<'_, Self>, _: &Aimed<Self, String>) -> Result<(), Refusal> {
+        self.0.acts.say("delete");
+        self.0.acts.field.lock().unwrap().text.clear();
+        Ok(())
+    }
+    fn commit_value(
+        &self,
+        _: &Held<'_, Self>,
+        _: &Aimed<Self, String>,
+    ) -> Result<Committed, Refusal> {
+        self.0.acts.say("commit");
+        Ok(Committed::default())
+    }
+    fn without_keys(&self, _: &Aimed<Self, String>) -> Option<Sent> {
+        let written = self.0.acts.field.lock().unwrap().written;
+        written.then(|| self.0.acts.send("write instead", Behind))
+    }
+}
+
+fn os(acts: Acts) -> Os {
+    let mut screen = Screen::default();
+    screen.acts = acts;
+    Fake::on(screen)
+}
+
+fn input<T>(action: T, delivery: DeliveryMode) -> Input<Os, T> {
+    let mut call = Call::parse(&json!({}));
+    call.delivery = delivery;
+    Input {
+        call,
+        action,
+        desktop: false,
+        pid: 4,
+        window_id: Some(9),
+        element: ResolvedElement::None,
+        point: None,
+    }
+}
+
+fn press() -> Click {
+    Click {
+        button: "left".into(),
+        count: 1,
+        modifiers: Vec::new(),
+        action: "press".into(),
+        debug_image_out: None,
+        recorded: None,
+    }
+}
+
+pub(crate) fn steps(os: &Os) -> Vec<String> {
+    std::mem::take(&mut *os.0.acts.log.lock().unwrap())
+}
+
+const FRONT: DeliveryMode = DeliveryMode::Foreground;
+const BEHIND: DeliveryMode = DeliveryMode::BackgroundStrict;
+
+#[tokio::test]
+async fn the_foreground_is_taken_once_after_the_target_is_proven_and_given_back() {
+    let desk = os(Acts::default());
+    let sent = click(&desk, input(press(), FRONT)).await.unwrap();
+    let held = [
+        "aim",
+        "show",
+        "a11y can't",
+        "take window",
+        "press in front",
+        "give back",
+        "look",
+    ];
+    assert_eq!(steps(&desk), held);
+    assert_eq!(sent.notes, ["A window opened."]);
+    // It is given back when the input fails, too.
+    let broken = os(Acts {
+        fails: true,
+        ..Acts::default()
+    });
+    assert!(click(&broken, input(press(), FRONT)).await.is_err());
+    assert_eq!(steps(&broken), held[..6]);
+}
+
+#[tokio::test]
+async fn the_foreground_is_left_alone_when_the_target_is_reached_without_it() {
+    let desk = os(Acts::default());
+    click(&desk, input(press(), BEHIND)).await.unwrap();
+    assert_eq!(steps(&desk), ["aim", "show", "a11y can't", "press behind"]);
+    let anyway = os(Acts {
+        behind: true,
+        ..Acts::default()
+    });
+    click(&anyway, input(press(), FRONT)).await.unwrap();
+    assert_eq!(steps(&anyway).last().unwrap(), "press behind");
+    let accessible = os(Acts {
+        a11y: true,
+        ..Acts::default()
+    });
+    click(&accessible, input(press(), FRONT)).await.unwrap();
+    assert_eq!(steps(&accessible), ["aim", "show", "a11y"]);
+}
+
+#[tokio::test]
+async fn native_delivery_keeps_the_request_even_when_the_actual_mode_differs() {
+    use crate::{
+        action_record::RequestedDelivery,
+        driver::{Backend, Outcome},
+    };
+    let desk = os(Acts {
+        behind: true,
+        ..Acts::default()
+    });
+    let command = NativeCommand::Click(input(press(), FRONT));
+    let Outcome::Delivered(_, _, sent, _) = desk.execute(command, None, None).await.unwrap() else {
+        panic!("expected a delivered click");
+    };
+    assert_eq!(
+        sent.record.requested_delivery,
+        RequestedDelivery::Foreground
+    );
+    assert_eq!(sent.record.actual_delivery, Some(Behind));
+}
+
+#[tokio::test]
+async fn both_kinds_of_drag_take_the_same_path() {
+    for (delivery, step) in [(FRONT, "drag in front"), (BEHIND, "drag behind")] {
+        let desk = os(Acts::default());
+        let drag_to = Drag {
+            waypoints: vec![(1.0, 0.0), (5.0, 0.0)],
+            button: "left".into(),
+            modifiers: Vec::new(),
+            duration_ms: 0,
+            steps: 2,
+        };
+        let mut call = input(drag_to, delivery);
+        call.point = Some((1.0, 0.0));
+        drag(&desk, call).await.unwrap();
+        let sent = format!("{step} [(6.0, 0.0), (10.0, 0.0)]");
+        assert!(steps(&desk).contains(&sent));
+    }
+}
+
+#[tokio::test]
+async fn a_multipoint_drag_routes_all_waypoints_through_both_delivery_modes() {
+    use crate::wire::Bound;
+
+    for (delivery, mode, step) in [
+        ("foreground", FRONT, "drag in front"),
+        ("background", BEHIND, "drag behind"),
+    ] {
+        let desk = os(Acts::default());
+        let drag_to = Drag {
+            waypoints: vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)],
+            button: "left".into(),
+            modifiers: Vec::new(),
+            duration_ms: 0,
+            steps: 4,
+        };
+        let mut call = input(drag_to, mode);
+        call.point = Some((0.0, 0.0));
+        drag(&desk, call).await.unwrap();
+        let sent = format!("{step} [(10.0, 0.0), (20.0, 0.0), (20.0, 10.0), (20.0, 20.0)]");
+        assert!(steps(&desk).contains(&sent));
+
+        // Exercise wire decoding, typed session admission and dispatch together.
+        let mut driver = crate::Driver::new(desk.clone(), Default::default());
+        driver
+            .services
+            .operations
+            .insert("drag".into(), Operation::Drag);
+        driver
+            .services
+            .describe(Operation::Drag.definition(Os::PLATFORM));
+        let session = Arc::new(driver).session(Default::default());
+        let result = session
+            .invoke(
+                "drag",
+                json!({
+                    "pid": 1,
+                    "window_id": 2,
+                    "path": [[0, 0], [10, 0], [10, 10]],
+                    "steps": 4,
+                    "duration_ms": 0,
+                    "delivery_mode": delivery,
+                }),
+                crate::command::Pixels::Screenshot,
+                false,
+            )
+            .await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert!(steps(&desk).contains(&sent));
+    }
+}
+
+#[tokio::test]
+async fn drag_rejects_malformed_or_ambiguous_paths_before_dispatch() {
+    let desk = os(Acts::default());
+    let tool = TestOperation::new(desk.clone(), Operation::Drag);
+    let too_long: Vec<serde_json::Value> =
+        (0..=MAX_DRAG_WAYPOINTS).map(|i| json!([i, i])).collect();
+    for bad in [
+        json!({"pid": 1, "window_id": 2, "path": [[0, 0]]}),
+        json!({"pid": 1, "window_id": 2, "path": []}),
+        json!({"pid": 1, "window_id": 2, "path": [[0, 0], [1]]}),
+        json!({"pid": 1, "window_id": 2, "path": [[0, 0], ["x", 1]]}),
+        json!({"pid": 1, "window_id": 2, "path": too_long}),
+        json!({"pid": 1, "window_id": 2, "path": [[0, 0], [5, 5]], "from_x": 0}),
+        json!({"pid": 1, "window_id": 2, "path": [[0, 0], [5, 5]], "to_y": 5}),
+        json!({"scope": "desktop", "path": [[0, 0], [5, 5]], "from_x": 0, "from_y": 0, "to_x": 5, "to_y": 5}),
+        json!({"scope": "desktop", "path": [[0, 0]]}),
+        json!({"pid": 1, "window_id": 2}),
+    ] {
+        let result = tool.invoke(bad.clone()).await;
+        assert_eq!(result.is_error, Some(true), "expected refusal for {bad}");
+        let code = result
+            .structured_content
+            .as_ref()
+            .and_then(|s| s["code"].as_str());
+        assert_eq!(
+            code,
+            Some("invalid_arguments"),
+            "bad code for {bad}: {result:?}"
+        );
+        assert!(steps(&desk).is_empty(), "refused drag must not touch OS");
+    }
+}
+
+/// The click that places the focus is a whole action of its own, and ends
+/// before the keys take the foreground.
+#[tokio::test]
+async fn keys_at_a_point_follow_a_click_there() {
+    let desk = os(Acts::default());
+    let text = Text {
+        text: "hi".into(),
+        delay_ms: None,
+        locked: false,
+    };
+    let mut call = input(text, FRONT);
+    call.point = Some((1.0, 2.0));
+    type_text(&desk, call).await.unwrap();
+    let steps = steps(&desk).join(", ");
+    let place = "aim, show, aim, show, a11y can't, take window, press in front, give back, look";
+    let keys = "a11y can't, take window, text in front, give back, look";
+    assert_eq!(steps, format!("{place}, {keys}"));
+}
+
+#[tokio::test]
+async fn a_menu_goes_to_the_front_only_when_accessibility_can_t_choose() {
+    let choose = || Menu {
+        pid: 4,
+        window_id: 9,
+        path: vec!["File".into()],
+        delivery: BEHIND,
+        prompt: crate::security_prompt::PromptInput::Refuse,
+    };
+    let desk = os(Acts::default());
+    menu(&desk, choose()).await.unwrap();
+    let held = [
+        "a11y can't",
+        "take menu",
+        "menu in front",
+        "give back",
+        "look",
+    ];
+    assert_eq!(steps(&desk), held);
+    let accessible = os(Acts {
+        a11y: true,
+        ..Acts::default()
+    });
+    menu(&accessible, choose()).await.unwrap();
+    assert_eq!(steps(&accessible), ["a11y"]);
+}
+
+fn field(text: &str, takes: usize) -> TextField {
+    TextField {
+        text: text.to_owned(),
+        takes,
+        ..TextField::default()
+    }
+}
+
+async fn typed(field: TextField, value: &str, delivery: DeliveryMode) -> (Sent, Vec<String>) {
+    let desk = os(Acts {
+        field: Mutex::new(field),
+        ..Acts::default()
+    });
+    let sent = set_value(&desk, input(value.to_owned(), delivery)).await;
+    (sent, steps(&desk).split_off(2))
+}
+
+#[tokio::test]
+async fn an_accepted_write_counts_once_the_control_shows_it() {
+    let desk = os(Acts {
+        a11y: true,
+        ..Acts::default()
+    });
+    let sent = set_value(&desk, input("40".to_owned(), BEHIND))
+        .await
+        .unwrap();
+    assert_eq!(steps(&desk), ["aim", "show", "a11y"]);
+    assert_eq!(
+        sent.record.evidence[0].kind,
+        EvidenceKind::AccessibilityReadback
+    );
+
+    let field = TextField {
+        text: "10".into(),
+        stubborn: true,
+        ..TextField::default()
+    };
+    let desk = os(Acts {
+        a11y: true,
+        field: Mutex::new(field),
+        ..Acts::default()
+    });
+    let sent = set_value(&desk, input("40".to_owned(), BEHIND)).await;
+    let sent = sent.unwrap();
+    assert_eq!(sent.record.effect, ActionEffect::SuspectedNoop);
+    assert_eq!(sent.notes, [notes::reads_back("10")]);
+}
+
+#[tokio::test]
+async fn a_value_is_typed_over_the_old_one_after_its_first_key_showed() {
+    for (delivery, hold) in [(BEHIND, "hold keys"), (FRONT, "take window")] {
+        let (sent, steps) = typed(field("old", 9), "new", delivery).await;
+        let sent = sent.unwrap();
+        let all = [
+            hold,
+            "focus",
+            "select",
+            "type n",
+            "type ew",
+            "commit",
+            "give back",
+        ];
+        assert_eq!(steps[..7], all);
+        assert_eq!(sent.record.delivered_count, Some(3));
+        assert_eq!(sent.record.evidence.len(), 1);
+    }
+}
+
+/// Seeing "a" proves no key when "a" was there before.
+#[tokio::test]
+async fn old_text_that_looks_like_the_first_key_is_deleted_first() {
+    let (sent, steps) = typed(field("a", 9), "ab", BEHIND).await;
+    assert!(sent.is_ok());
+    assert_eq!(steps[2..6], ["select", "delete", "type a", "type b"]);
+    let (sent, steps) = typed(field("old", 9), "", BEHIND).await;
+    assert!(sent.is_ok());
+    assert_eq!(steps[2..5], ["select", "delete", "commit"]);
+    assert!(!needs_clear("", "a") && !needs_clear("ab", "a") && needs_clear("a", "ab"));
+}
+
+fn needs_clear(current: &str, value: &str) -> bool {
+    value::needs_clear_first(current, value)
+}
+
+#[tokio::test]
+async fn typing_stops_when_the_first_key_never_shows() {
+    let (sent, steps) = typed(field("old", 0), "new", BEHIND).await;
+    let refusal = sent.unwrap_err();
+    assert_eq!(refusal.fault().unwrap().reason, Some("keys_not_received"));
+    assert_eq!(refusal.fault().unwrap().effect, Effect::Failed);
+    assert_eq!(steps[2..], ["select", "type n", "give back"]);
+    let writable = TextField {
+        written: true,
+        ..field("old", 0)
+    };
+    let (sent, steps) = typed(writable, "new", BEHIND).await;
+    assert!(sent.is_ok());
+    assert_eq!(steps[3..], ["type n", "write instead", "give back"]);
+}
+
+#[tokio::test]
+async fn text_that_did_not_all_show_is_never_called_a_success() {
+    let (sent, _) = typed(field("", 1), "ab", BEHIND).await;
+    let refusal = sent.unwrap_err();
+    assert_eq!(refusal.fault().unwrap().effect, Effect::Uncertain);
+}
+
+#[tokio::test]
+async fn a_field_that_never_says_what_it_holds_takes_the_value_unseen() {
+    let silent = TextField {
+        silent: true,
+        ..field("", 9)
+    };
+    let (sent, steps) = typed(silent, "secret", BEHIND).await;
+    assert!(sent.unwrap().record.evidence.is_empty());
+    assert_eq!(steps[2..5], ["select", "type secret", "commit"]);
+}
+
+#[tokio::test]
+async fn a_direct_foreground_write_focuses_the_control_when_requested() {
+    for (done, expected_effect) in [
+        (false, ActionEffect::Confirmed),
+        (true, ActionEffect::Unverifiable),
+    ] {
+        let desk = os(Acts {
+            a11y: true,
+            focus_written: true,
+            field: Mutex::new(TextField {
+                done,
+                ..TextField::default()
+            }),
+            ..Acts::default()
+        });
+        let sent = set_value(&desk, input("https://example.com".to_owned(), FRONT))
+            .await
+            .unwrap();
+        assert_eq!(
+            steps(&desk),
+            [
+                "aim",
+                "show",
+                "a11y",
+                "take window",
+                "focus",
+                "give back",
+                "look",
+            ],
+            "done={done}"
+        );
+        assert_eq!(sent.record.effect, expected_effect, "done={done}");
+        assert_eq!(sent.record.committed, None, "done={done}");
+        assert_eq!(sent.notes, ["A window opened."], "done={done}");
+    }
+}
+
+#[tokio::test]
+async fn a_direct_write_never_takes_focus_in_background_or_without_opt_in_or_on_noop() {
+    for (label, delivery, focus_written, behind, stubborn) in [
+        (
+            "background preferred",
+            DeliveryMode::BackgroundPreferred,
+            true,
+            false,
+            false,
+        ),
+        ("background strict", BEHIND, true, false, false),
+        ("foreground without opt-in", FRONT, false, false, false),
+        ("foreground without front target", FRONT, true, true, false),
+        ("foreground suspected noop", FRONT, true, false, true),
+    ] {
+        let desk = os(Acts {
+            a11y: true,
+            focus_written,
+            behind,
+            field: Mutex::new(TextField {
+                text: "before".into(),
+                stubborn,
+                ..TextField::default()
+            }),
+            ..Acts::default()
+        });
+        let sent = set_value(&desk, input("after".to_owned(), delivery))
+            .await
+            .unwrap();
+        assert_eq!(steps(&desk), ["aim", "show", "a11y"], "{label}");
+        assert_eq!(sent.record.committed, None, "{label}");
+        if stubborn {
+            assert_eq!(sent.record.effect, ActionEffect::SuspectedNoop, "{label}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unconfirmed_post_write_focus_keeps_the_write_and_marks_commit_unproven() {
+    use cua_driver_contract::ActionCommit;
+
+    let unfocusable = os(Acts {
+        a11y: true,
+        focus_written: true,
+        focus_refused: Some("element [3] is not keyboard-focusable"),
+        field: Mutex::new(TextField {
+            done: true,
+            ..TextField::default()
+        }),
+        ..Acts::default()
+    });
+    let sent = set_value(&unfocusable, input("after".to_owned(), FRONT))
+        .await
+        .unwrap();
+    assert_eq!(
+        steps(&unfocusable),
+        [
+            "aim",
+            "show",
+            "a11y",
+            "take window",
+            "focus",
+            "give back",
+            "look",
+        ]
+    );
+    assert_eq!(sent.record.effect, ActionEffect::Unverifiable);
+    assert_eq!(sent.record.committed, Some(ActionCommit::Unproven));
+    assert_eq!(
+        sent.notes[0],
+        "The value was written, but keyboard focus could not be confirmed \
+         (element [3] is not keyboard-focusable); a following key may go elsewhere."
+    );
+    assert_eq!(sent.notes[1], "A window opened.");
+
+    let locked = os(Acts {
+        a11y: true,
+        focus_written: true,
+        front_refused: Some("Windows kept another window in front"),
+        ..Acts::default()
+    });
+    let sent = set_value(&locked, input("after".to_owned(), FRONT))
+        .await
+        .unwrap();
+    assert_eq!(steps(&locked), ["aim", "show", "a11y", "take window"]);
+    assert_eq!(sent.record.effect, ActionEffect::Confirmed);
+    assert_eq!(sent.record.committed, Some(ActionCommit::Unproven));
+    assert!(
+        sent.notes[0].contains("Windows kept another window in front"),
+        "{:?}",
+        sent.notes
+    );
+
+    let preserved = os(Acts {
+        a11y: true,
+        focus_written: true,
+        focus_refused: Some("provider refused"),
+        field: Mutex::new(TextField {
+            done: true,
+            committed: Some(ActionCommit::NotCommitted),
+            ..TextField::default()
+        }),
+        ..Acts::default()
+    });
+    let sent = set_value(&preserved, input("after".to_owned(), FRONT))
+        .await
+        .unwrap();
+    assert_eq!(sent.record.committed, Some(ActionCommit::NotCommitted));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreground_after_runs_inside_in_turn_not_on_a_tokio_worker() {
+    tokio::spawn(async {
+        let clicked = os(Acts {
+            after_blocks_on_runtime: true,
+            ..Acts::default()
+        });
+        let sent = click(&clicked, input(press(), FRONT)).await.unwrap();
+        assert_eq!(sent.notes, ["A window opened."]);
+        assert!(steps(&clicked).ends_with(&["give back".to_owned(), "look".to_owned()]));
+
+        for focus_refused in [None, Some("element is not keyboard-focusable")] {
+            let written = os(Acts {
+                a11y: true,
+                focus_written: true,
+                focus_refused,
+                after_blocks_on_runtime: true,
+                ..Acts::default()
+            });
+            let sent = set_value(&written, input("after".to_owned(), FRONT))
+                .await
+                .unwrap();
+            assert_eq!(
+                sent.notes.last().map(AsRef::as_ref),
+                Some("A window opened."),
+                "focus_refused={focus_refused:?}"
+            );
+            assert!(
+                steps(&written).ends_with(&["give back".to_owned(), "look".to_owned()]),
+                "focus_refused={focus_refused:?}"
+            );
+        }
+    })
+    .await
+    .unwrap();
+}

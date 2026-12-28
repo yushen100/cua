@@ -135,22 +135,21 @@ export function snapshotPath(platform: ReferencePlatform, dir = SPEC_DIR): strin
 export const CLI_GROUPS: CliGroup[] = [
   {
     slug: 'serve-and-configure',
-    title: 'Serve, configure and update',
+    title: 'Serve and configure',
     summary:
-      'Serve MCP and call tools from the shell; run the daemon; grant permissions and diagnose; configure the driver, telemetry and cursor; update and pick a release channel',
+      'Serve MCP and call tools from the shell; run the daemon; grant permissions and diagnose; configure the driver and telemetry',
     commands: [
-      'mcp', 'connect', 'mcp-config', 'list-tools', 'describe', 'call', 'manifest', 'dump-docs',
+      'mcp', 'list-tools', 'describe', 'call', 'dump-docs',
       'serve', 'stop', 'status', 'sessions', 'grant', 'revoke', 'autostart',
-      'permissions', 'kwin-capture', 'doctor', 'diagnose', 'test',
-      'config', 'telemetry', 'cursor-theme', 'cursor',
-      'check-update', 'update', 'channel',
+      'permissions', 'kwin-capture', 'doctor',
+      'config', 'telemetry', 'version',
     ],
   },
   {
-    slug: 'skills-and-recording',
-    title: 'Skills and recording',
-    summary: 'The agent skill pack, signed extensions, perception and trajectory recording',
-    commands: ['skills', 'extension', 'perception', 'recording'],
+    slug: 'perception-and-recording',
+    title: 'Perception and recording',
+    summary: 'Perception and trajectory recording',
+    commands: ['perception', 'recording'],
   },
 ];
 
@@ -182,14 +181,14 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
     slug: 'click',
     title: 'Click tool',
-    summary: 'Click by element or pixel, choose a button and count, or hover',
+    summary: 'Click by element or pixel and choose a button and count',
     tools: ['click'],
   },
   {
     slug: 'pointer',
     title: 'Pointer tools',
-    summary: 'Drag and scroll',
-    tools: ['drag', 'scroll', 'parallel_mouse_drag'],
+    summary: 'Hover, drag and scroll',
+    tools: ['hover', 'drag', 'scroll', 'parallel_mouse_drag'],
   },
   {
     slug: 'keyboard',
@@ -246,8 +245,8 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
     slug: 'maintenance',
     title: 'Configuration and maintenance tools',
-    summary: 'Configuration, permissions, health, updates, extensions and on-demand guides',
-    tools: ['get_config', 'set_config', 'check_permissions', 'health_report', 'check_for_update', 'install_extension', 'get_guide'],
+    summary: 'Configuration, permissions and health',
+    tools: ['get_config', 'set_config', 'check_permissions', 'health_report'],
   },
 ];
 

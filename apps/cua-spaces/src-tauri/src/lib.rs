@@ -17,6 +17,8 @@
 pub mod agent_config;
 pub mod agent_setup;
 pub mod agents;
+#[cfg(test)]
+mod app_commands;
 pub mod app_core;
 pub mod auth;
 pub mod biometric;
@@ -31,6 +33,7 @@ pub mod host_backend;
 pub mod installer;
 pub mod keyvault;
 pub mod login_item;
+mod media_csp;
 pub mod persistent;
 pub mod presence;
 pub mod sf_symbol;
@@ -40,6 +43,8 @@ pub mod telemetry;
 pub mod tray;
 pub mod viewer_windows;
 pub mod webview_data;
+#[cfg(test)]
+mod window_access;
 pub mod window_drag;
 
 use std::sync::Mutex;
@@ -395,6 +400,11 @@ fn host_backend(core: &std::sync::Arc<core::AppCore>) -> std::sync::Arc<dyn host
     ))
 }
 
+/// The app's compiled configuration, assets and window permissions.
+fn context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let config = core::CoreConfig::from_env();
@@ -472,6 +482,8 @@ pub fn run() {
             commands::launch_agent_terminal,
             commands::open_space_stream,
             commands::close_space_stream,
+            commands::space_clipboard_setting,
+            commands::set_space_clipboard,
             commands::teleport_manifest,
             commands::teleport_push,
             commands::teleport_catalog,
@@ -866,7 +878,7 @@ pub fn run() {
 
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context())
         .expect("error while building Cua Spaces")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {

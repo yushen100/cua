@@ -272,6 +272,9 @@ pub(crate) mod imp {
             widen: r.widen,
             // Opting out travels as the `cua.relay=off` label.
             relay: None,
+            // Only a host create for another account sets these.
+            create_new: false,
+            public_image: false,
         })
     }
 
@@ -1259,13 +1262,15 @@ pub(crate) mod imp {
             let services = space
                 .declared_services()
                 .iter()
-                .map(|(name, svc)| pb::SpaceServiceEndpoint {
-                    name: name.clone(),
-                    url: format!(
-                        "{base}/v1/spaces/{key}/svc/{}",
-                        passthrough::encode_segment(name)
-                    ),
-                    mcp_path: svc.mcp_path.clone(),
+                .map(|(name, svc)| {
+                    let mount =
+                        format!("/v1/spaces/{key}/svc/{}", passthrough::encode_segment(name));
+                    pb::SpaceServiceEndpoint {
+                        name: name.clone(),
+                        url: format!("{base}{mount}"),
+                        mcp_path: svc.mcp_path.clone(),
+                        token: self.rt().grant_service(&mount, &id),
+                    }
                 })
                 .collect();
             ok(pb::ConnectSpaceResponse {

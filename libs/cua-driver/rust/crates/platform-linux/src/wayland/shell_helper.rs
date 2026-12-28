@@ -16,11 +16,9 @@
 //!   (the GNOME analogue of the X11 `_GTK_FRAME_EXTENTS` reconstruction).
 //! - `MoveCursor(x,y)` / `ClickPulse(x,y)` / `HideCursor()` — draw the agent
 //!   cursor as a Clutter actor on the compositor stage.
-//! - `SetCursorState(...)` / `SetCursorColor(...)` — keep the compositor cursor
-//!   aligned with the shared semantic theme and active session identity.
-//! - `PlayCursorPath(json)` / `SetCursorLook(json)` (API 11) — play the shared
-//!   planner's poses (path, float, rotation) and paint the shared halo
-//!   (`cursor_overlay::pose_stream`).
+//! - `SetCursorColor(...)` / `SetSessionLabel(...)` — show which session it is.
+//! - `PlayCursorPath(json)` / `SetCursorLook(json)` (API 11) — play one glide
+//!   and turn the helper's own resting motion off (`shell_cursor`).
 //! - `CaptureWindow(id,pid)` (API 9) / `CaptureWindowPreview(id,pid,max)`
 //!   (API 10) — snapshot one window's own actor, so a covering window never
 //!   shows; the preview variant downscales on the GPU first.
@@ -37,6 +35,8 @@ pub(super) use adapter::Adapter;
 use std::time::{Duration, Instant};
 
 use super::compositor_peer::{current_uid, parse_first_u32, parse_quoted_string};
+#[cfg(feature = "portal-input")]
+use super::kwin_keystate::LockKeys;
 use crate::foreign_toplevel_pid::sole;
 use crate::x11::WindowInfo;
 use cua_driver_core::desktop_state::foreground::operation_deadline;
@@ -58,14 +58,28 @@ const SEMANTIC_CURSOR_API_VERSION: u32 = 8;
 pub const WINDOW_CAPTURE_API_VERSION: u32 = 9;
 /// `CaptureWindowPreview(id, pid, max_dimension)`: GPU-downscaled capture.
 pub const WINDOW_PREVIEW_API_VERSION: u32 = 10;
-/// `SetCursorLook(json)` / `PlayCursorPath(json)`: the helper plays the
-/// shared planner's poses (float, rotation) and paints the shared halo.
+/// `SetCursorLook(json)` / `PlayCursorPath(json)`: the helper plays the glide
+/// as timed positions.
 pub const POSE_CURSOR_API_VERSION: u32 = 11;
+/// `GetKeyboard()`: the active layout, the lock keys and held modifiers.
+pub const KEYBOARD_API_VERSION: u32 = 14;
 
 #[derive(Debug, Clone)]
 struct ShellWindow {
     info: WindowInfo,
     focused: bool,
+    /// An open menu, combo list or tooltip. Helpers before API 14 don't say.
+    popup: bool,
+    /// Where the client's surface starts. `None` from a Shell without it.
+    surface: Option<(i32, i32)>,
+}
+
+/// Where Mutter puts one window: the frame it manages, and where the client's
+/// surface starts, outside that frame when the client draws its own shadow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Placement {
+    pub(crate) frame: (i32, i32, u32, u32),
+    pub(crate) surface: (i32, i32),
 }
 
 pub fn available() -> bool {
@@ -516,12 +530,10 @@ fn decode_capture(raw: &str) -> Option<Vec<u8>> {
 /// A zero `window_id` is a PID-only query and needs the PID to own exactly
 /// one window: another window's origin would place every element wrongly.
 ///
-/// `Backend::Wlr` crops the Shell stage to this same frame
-/// rectangle, and GTK's AT-SPI `CoordType::Window` coordinates are relative to
-/// that frame. Using Mutter's larger surface-buffer rectangle here shifts
-/// elements up and left by the client-side shadow extents whenever the window
-/// is floating, so pixel actions derived from the returned screenshot miss
-/// their target.
+/// `Backend::Wlr` crops the Shell stage to this same frame rectangle, and
+/// GTK 4's AT-SPI `CoordType::Window` coordinates are relative to that frame.
+/// GTK 3 and Chromium measure from their surface instead: see
+/// [`window_placement`].
 pub fn window_origin(pid: u32, window_id: u64) -> Option<(i32, i32)> {
     let raw = gdbus_call("GetRects", &[], operation_deadline(CALL_CAP))?;
     parse_window_origin(&raw, pid, window_id)
@@ -533,6 +545,26 @@ fn parse_window_origin(raw: &str, pid: u32, window_id: u64) -> Option<(i32, i32)
         (window_id != 0).then_some(window_id),
     )?;
     Some((window.x, window.y))
+}
+
+/// [`Placement`] of the exact window `window_id` owned by `pid`.
+pub(crate) fn window_placement(pid: u32, window_id: u64) -> Option<Placement> {
+    let raw = gdbus_call("GetRects", &[], operation_deadline(CALL_CAP))?;
+    parse_window_placement(&raw, pid, window_id)
+}
+
+fn parse_window_placement(raw: &str, pid: u32, window_id: u64) -> Option<Placement> {
+    let windows = parse_shell_windows(raw, Some(pid))?;
+    let window = sole(
+        windows
+            .into_iter()
+            .filter(|window| window.info.xid == window_id),
+    )?;
+    let info = window.info;
+    Some(Placement {
+        frame: (info.x, info.y, info.width, info.height),
+        surface: window.surface?,
+    })
 }
 
 /// The one window matching `window_id`, or the only window when no ID is
@@ -598,6 +630,44 @@ pub fn trusted_window_ids_for_pid(pid: u32) -> Option<Vec<u64>> {
             .map(|window| window.info.xid)
             .collect(),
     )
+}
+
+/// [`trusted_window_ids_for_pid`] without the popups the process has open: an
+/// open menu belongs to one of its windows and is not another one.
+pub(crate) fn trusted_top_level_ids_for_pid(pid: u32) -> Option<Vec<u64>> {
+    let windows = trusted_shell_windows(Some(pid), operation_deadline(CALL_CAP))?;
+    Some(top_level_ids(&windows))
+}
+
+fn top_level_ids(windows: &[ShellWindow]) -> Vec<u64> {
+    let top_levels = windows.iter().filter(|window| !window.popup);
+    top_levels.map(|window| window.info.xid).collect()
+}
+
+/// The keyboard as GNOME Shell knows it: the active layout's index in the
+/// keymap, when the Shell can say, and the lock and modifier keys. `None`
+/// without a verified helper of [`KEYBOARD_API_VERSION`].
+#[cfg(feature = "portal-input")]
+pub(super) fn keyboard() -> Option<(Option<u32>, LockKeys)> {
+    let deadline = operation_deadline(CALL_CAP);
+    let owner = shell_owner_with_min_version(Some(KEYBOARD_API_VERSION), deadline)?;
+    let method = format!("{IFACE}.GetKeyboard");
+    parse_keyboard(&transport::call(&owner, PATH, &method, &[], deadline)?)
+}
+
+#[cfg(feature = "portal-input")]
+fn parse_keyboard(raw: &str) -> Option<(Option<u32>, LockKeys)> {
+    let keyboard: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let flag = |field: &str| keyboard.get(field)?.as_bool();
+    let layout = keyboard.get("layout").and_then(serde_json::Value::as_u64);
+    Some((
+        layout.and_then(|layout| u32::try_from(layout).ok()),
+        LockKeys {
+            caps: flag("caps")?,
+            num: flag("num")?,
+            modifier_held: flag("modifier_held")?,
+        },
+    ))
 }
 
 /// The window the verified Shell owner reports focused, `None` when none is.
@@ -723,6 +793,8 @@ fn shell_window(window: &serde_json::Value, filter_pid: Option<u32>) -> Option<S
             height,
         },
         focused: flag("focused").unwrap_or(false),
+        popup: flag("popup").unwrap_or(false),
+        surface: position("buffer_x").zip(position("buffer_y")),
     })
 }
 
@@ -733,47 +805,34 @@ fn cursor(method: &str, args: &[String]) -> bool {
 }
 
 /// Glide the agent cursor to screen `(x, y)`.
-pub fn move_cursor(x: i32, y: i32) {
-    cursor("MoveCursor", &[x.to_string(), y.to_string()]);
+pub fn move_cursor(x: i32, y: i32) -> bool {
+    cursor("MoveCursor", &[x.to_string(), y.to_string()])
 }
 
 /// Snap + pulse the agent cursor at screen `(x, y)` (a click indicator).
-pub fn click_pulse(x: i32, y: i32) {
-    cursor("ClickPulse", &[x.to_string(), y.to_string()]);
+pub fn click_pulse(x: i32, y: i32) -> bool {
+    cursor("ClickPulse", &[x.to_string(), y.to_string()])
 }
 
 /// Set the stable session-specific fill color for the compositor cursor.
-pub fn set_cursor_color(fill_color: &str) {
-    cursor("SetCursorColor", &[fill_color.to_owned()]);
+pub fn set_cursor_color(fill_color: &str) -> bool {
+    cursor("SetCursorColor", &[fill_color.to_owned()])
 }
 
-/// Update the compositor-owned cursor's semantic action state.
-///
-/// Callers gate this method on helper v8 so an older helper cannot silently
-/// render the retired cursor artwork.
-pub fn set_cursor_state(action: &str, delivery: &str, target: &str, active: bool) {
-    let active = active.to_string();
-    cursor(
-        "SetCursorState",
-        &[action, delivery, target, &active].map(str::to_owned),
-    );
+/// Set the compositor cursor's resting motion and glow. Helper API 11.
+pub fn set_cursor_look(look_json: &str) -> bool {
+    cursor("SetCursorLook", &[look_json.to_owned()])
 }
 
-/// Set the resting float and halo the compositor cursor paints
-/// ([`cursor_overlay::pose_stream::PoseLook::to_json`]). Helper API 11.
-pub fn set_cursor_look(look_json: &str) {
-    cursor("SetCursorLook", &[look_json.to_owned()]);
-}
-
-/// Play a planned move on the compositor cursor
-/// ([`cursor_overlay::pose_stream::PoseTrack::to_json`]). Helper API 11.
-pub fn play_cursor_path(track_json: &str) {
-    cursor("PlayCursorPath", &[track_json.to_owned()]);
+/// Play a move, given as timed positions, on the compositor cursor. Helper
+/// API 11.
+pub fn play_cursor_path(track_json: &str) -> bool {
+    cursor("PlayCursorPath", &[track_json.to_owned()])
 }
 
 /// Set the renderer-visible public session label for the compositor cursor.
-pub fn set_session_label(label: &str) {
-    cursor("SetSessionLabel", &[label.to_owned()]);
+pub fn set_session_label(label: &str) -> bool {
+    cursor("SetSessionLabel", &[label.to_owned()])
 }
 
 /// Hide the agent cursor. Returns whether the verified helper accepted the call.
@@ -900,6 +959,15 @@ mod tests {
 
         assert_eq!(parse_window_origin(raw, 6079, 46), Some((14, 12)));
         assert_eq!(parse_window_origin(raw, 6079, 0), Some((14, 12)));
+        let placement = Placement {
+            frame: (14, 12, 560, 736),
+            surface: (0, 0),
+        };
+        assert_eq!(parse_window_placement(raw, 6079, 46), Some(placement));
+        assert_eq!(parse_window_placement(raw, 6079, 47), None);
+        assert_eq!(parse_window_placement(raw, 6080, 46), None);
+        let without_surface = raw.replace("buffer_", "unknown_");
+        assert_eq!(parse_window_placement(&without_surface, 6079, 46), None);
     }
 
     #[test]
@@ -1182,6 +1250,8 @@ mod tests {
                 height: 480,
             },
             focused,
+            popup: false,
+            surface: None,
         }
     }
 
@@ -1241,6 +1311,40 @@ mod tests {
     }
 
     #[test]
+    fn an_open_menu_is_not_another_window_of_its_app() {
+        // GetRects on GNOME 46 while a GTK3 menu bar menu is open. Every id is
+        // listed, for focus checks; only the window itself is a top-level.
+        let raw = r#"[{"id":21,"pid":275,"title":"CuaTestHarness GTK3","x":118,"y":128,"w":560,"h":757,"popup":false},{"id":22,"pid":275,"title":"","x":130,"y":203,"w":146,"h":26,"popup":true}]"#;
+        let windows = parse_shell_windows(raw, Some(275)).expect("valid helper response");
+        assert_eq!(windows.len(), 2);
+        assert_eq!(top_level_ids(&windows), [21]);
+
+        // A helper before API 14 doesn't mark popups, so nothing is left out.
+        let old = parse_shell_windows(&raw.replace(r#","popup":true"#, ""), Some(275)).unwrap();
+        assert_eq!(top_level_ids(&old), [21, 22]);
+    }
+
+    #[cfg(feature = "portal-input")]
+    #[test]
+    fn the_shell_reports_the_keyboard_or_nothing() {
+        let locks = |caps, modifier_held| LockKeys {
+            caps,
+            num: false,
+            modifier_held,
+        };
+        assert_eq!(
+            parse_keyboard(r#"{"layout":1,"caps":true,"num":false,"modifier_held":false}"#),
+            Some((Some(1), locks(true, false)))
+        );
+        // The Shell can't vouch for the layout, but still knows the locks.
+        assert_eq!(
+            parse_keyboard(r#"{"layout":null,"caps":false,"num":false,"modifier_held":true}"#),
+            Some((None, locks(false, true)))
+        );
+        assert_eq!(parse_keyboard(r#"{"layout":0}"#), None);
+    }
+
+    #[test]
     fn preserves_exact_focus_from_shell_snapshot() {
         let raw = r#"[{"id":46,"pid":6079,"title":"Target","x":66,"y":32,"w":958,"h":736,"focused":false,"minimized":false,"visible":true,"stacking":2},{"id":47,"pid":6080,"title":"Sentinel","x":0,"y":0,"w":100,"h":100,"focused":true,"minimized":false,"visible":true,"stacking":3}]"#;
         let windows = parse_shell_windows(raw, None).expect("valid helper response");
@@ -1253,8 +1357,10 @@ mod tests {
     #[test]
     fn bundled_helper_uses_host_owned_modifier_badge_chips() {
         assert!(EXTENSION_SOURCE.contains("GetVersion()"));
-        // v13 adds Move(id, x, y) for compositor-side window placement.
-        assert!(EXTENSION_SOURCE.contains("return 13;"));
+        // v14 adds GetKeyboard() and marks popups in GetRects().
+        assert_eq!(KEYBOARD_API_VERSION, 14);
+        assert!(EXTENSION_SOURCE.contains("return 14;"));
+        assert!(EXTENSION_SOURCE.contains("<method name=\"GetKeyboard\">"));
         assert!(EXTENSION_SOURCE.contains("<method name=\"Move\">"));
         assert!(EXTENSION_SOURCE.contains("PlayCursorPath(trackJson)"));
         assert!(EXTENSION_SOURCE.contains("SetCursorLook(lookJson)"));
@@ -1285,7 +1391,7 @@ mod tests {
         assert!(!EXTENSION_SOURCE.contains("function drawModifiers"));
         let metadata: serde_json::Value =
             serde_json::from_str(EXTENSION_METADATA).expect("valid bundled helper metadata");
-        assert_eq!(metadata["version"], 13);
+        assert_eq!(metadata["version"], KEYBOARD_API_VERSION);
 
         for action in [
             "idle", "observe", "click", "drag", "scroll", "text", "key", "navigate", "app",

@@ -10,8 +10,8 @@
 //! one DNS label under the host domain:
 //!
 //! - `s<16 hex>-<machine hex>.<domain>`: a private or team share. The 16 hex
-//!   are the share id; the machine hex is a prefix (12 or more characters)
-//!   of the id of the machine that serves it.
+//!   are the share id; the machine hex is the share label of the machine
+//!   that serves it ([`crate::directory::MachineRecord::share_label`]).
 //! - `p<40 hex>-<machine hex>.<domain>`: a public share. The 40 hex are its
 //!   token (160 bits), so the origin is itself the unguessable link.
 //!
@@ -123,8 +123,26 @@ pub struct ShareLabel {
     pub kind: ShareKind,
     /// The share id (private) or token (public), lowercase hex.
     pub sid: String,
-    /// A prefix of the serving machine's id.
-    pub machine_prefix: String,
+    /// The serving machine's share label.
+    pub machine_label: String,
+}
+
+fn is_hex(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether `label` can be a machine's share label: 12 to 16 lowercase hex
+/// characters, so every share origin fits in one DNS label.
+pub fn is_machine_label(label: &str) -> bool {
+    (12..=16).contains(&label.len()) && is_hex(label)
+}
+
+/// The share label clients that predate relay-issued labels derive from a
+/// machine id: its first 16 characters. `None` when those are not a label.
+pub fn derived_label(machine_id: &str) -> Option<String> {
+    let label: String = machine_id.chars().take(16).collect();
+    is_machine_label(&label).then_some(label)
 }
 
 /// Parses `s<16 hex>-<machine hex>` / `p<40 hex>-<machine hex>`.
@@ -139,14 +157,12 @@ pub fn parse_label(label: &str) -> Option<ShareLabel> {
     };
     let rest = &label[1..];
     let (sid, machine) = rest.split_once('-')?;
-    let hex = |s: &str| {
-        s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    };
-    (sid.len() == sid_len && hex(sid) && machine.len() >= 12 && hex(machine)).then(|| ShareLabel {
-        kind,
-        sid: sid.to_owned(),
-        machine_prefix: machine.to_owned(),
+    (sid.len() == sid_len && is_hex(sid) && machine.len() >= 12 && is_hex(machine)).then(|| {
+        ShareLabel {
+            kind,
+            sid: sid.to_owned(),
+            machine_label: machine.to_owned(),
+        }
     })
 }
 
@@ -261,6 +277,10 @@ struct SessionClaims {
     orgs: Vec<(String, Option<String>, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auth_time: Option<u64>,
+    /// When the account token of the sign-in was issued: the session is no
+    /// younger than that (see [`crate::erasure`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issued_at: Option<u64>,
     #[serde(default)]
     mfa: bool,
     /// The machine id the share lives on.
@@ -288,6 +308,7 @@ impl SessionClaims {
                 .map(|o| (o.alias.clone(), o.id.clone(), o.role.to_owned()))
                 .collect(),
             auth_time: who.auth_time,
+            issued_at: who.issued_at,
             mfa: who.mfa,
             mid: mid.to_owned(),
             sid: sid.to_owned(),
@@ -305,6 +326,7 @@ impl SessionClaims {
             email: self.email.clone(),
             name: self.name.clone(),
             auth_time: self.auth_time,
+            issued_at: self.issued_at,
             mfa: self.mfa,
             azp: None,
             orgs: self
@@ -336,7 +358,8 @@ pub enum Cookie {
     Absent,
     /// A valid session for this machine, share and host.
     Valid(Identity),
-    /// A cookie that is forged, expired or for another share.
+    /// A cookie that is forged, expired, for another share or of an erased
+    /// account.
     Invalid,
 }
 
@@ -467,17 +490,17 @@ impl Relay {
     }
 
     /// The share label a request's `Host` names, with the machine it
-    /// resolves to. `None`: not a share origin, or the machine prefix names
-    /// none or several machines.
+    /// resolves to: the registered one that holds exactly that share label,
+    /// else the one connected with a static relay token (which has no
+    /// directory record) whose id derives it. `None`: not a share origin, or
+    /// the label names no machine.
     pub(crate) fn share_origin(&self, host: &str) -> Option<(ShareLabel, String)> {
         let label = parse_label(&self.host_label(host)?)?;
-        let mut ids: std::collections::BTreeSet<String> = self.machine_ids().into_iter().collect();
-        ids.extend(self.directory.all().into_iter().map(|m| m.id));
-        let mut matches = ids
-            .into_iter()
-            .filter(|i| i.starts_with(&label.machine_prefix));
-        let id = matches.next()?;
-        matches.next().is_none().then_some((label, id))
+        let id = self
+            .directory
+            .id_for_share_label(&label.machine_label)
+            .or_else(|| self.static_id_for_share_label(&label.machine_label))?;
+        Some((label, id))
     }
 
     /// True when `host` is syntactically a share origin of this relay
@@ -540,9 +563,9 @@ impl Relay {
                     && c.host == host.to_ascii_lowercase()
                     && c.exp.saturating_sub(c.iat) <= SESSION_TTL_SECS
             });
-        match claims {
-            Some(c) => Cookie::Valid(c.identity()),
-            None => Cookie::Invalid,
+        match claims.map(|c| c.identity()) {
+            Some(who) if self.admit(&who).is_ok() => Cookie::Valid(who),
+            _ => Cookie::Invalid,
         }
     }
 
@@ -803,7 +826,10 @@ async fn exchange(relay: &Relay, code: &str, verifier: &str) -> Result<Identity,
         .map_err(|_| "token_endpoint_invalid")?;
     let access = body["access_token"].as_str().ok_or("no_access_token")?;
     let oidc = relay.config.oidc.as_ref().ok_or("disabled")?;
-    oidc.validate(access).await.map_err(|_| "token_invalid")
+    relay
+        .account_for_token(oidc, access)
+        .await
+        .map_err(|_| "token_invalid")
 }
 
 /// `GET /_cua/session?code&to` on a private share origin: trades the
@@ -842,6 +868,10 @@ pub fn session(relay: &Relay, request: &Request) -> Response {
         Ok(c) if c.live() && c.mid == mid && c.sid == label.sid && c.host == host => c,
         _ => return fail("bad_code"),
     };
+    let who = claims.identity();
+    if relay.admit(&who).is_err() {
+        return fail("account_erased");
+    }
     {
         let mut used = relay.share.used_codes.lock().expect("used codes");
         let now = now_secs();
@@ -850,7 +880,6 @@ pub fn session(relay: &Relay, request: &Request) -> Response {
             return fail("code_reused");
         }
     }
-    let who = claims.identity();
     let session = SessionClaims::new(&who, &mid, &label.sid, &host, SESSION_TTL_SECS);
     let token = relay.key.sign_json(TYP_SESSION, &session);
     let secure = if relay.share_scheme(headers) == "https" {
@@ -892,7 +921,7 @@ mod tests {
         let private = format!("s{}-{}", "a".repeat(16), &MACHINE[..12]);
         let l = parse_label(&private).unwrap();
         assert_eq!(l.kind, ShareKind::Private);
-        assert_eq!(l.machine_prefix, &MACHINE[..12]);
+        assert_eq!(l.machine_label, &MACHINE[..12]);
         assert_eq!(
             machine_path(&l, "/app/x", Some("q=1")),
             format!("/share/{}/app/x?q=1", "a".repeat(16))
@@ -908,7 +937,7 @@ mod tests {
             machine_path(&l, "/", None),
             format!("/share/pub/{}/", "b".repeat(40))
         );
-        // Wrong lengths, kinds, characters, too-short machine prefixes, and
+        // Wrong lengths, kinds, characters, too-short machine labels, and
         // labels past the DNS limit are not share labels.
         for bad in [
             format!("s{}-{}", "a".repeat(15), &MACHINE[..12]),
@@ -921,6 +950,19 @@ mod tests {
         ] {
             assert!(parse_label(&bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn machine_labels_are_the_hex_start_of_an_id() {
+        assert_eq!(derived_label(MACHINE).as_deref(), Some(&MACHINE[..16]));
+        assert_eq!(
+            derived_label(&MACHINE[..12]).as_deref(),
+            Some(&MACHINE[..12])
+        );
+        for none in [&MACHINE[..11], "space-0123456789abcdef", "0123456789ab-mac"] {
+            assert_eq!(derived_label(none), None, "{none}");
+        }
+        assert!(!is_machine_label(MACHINE), "too long for a public share");
     }
 
     #[test]
@@ -1012,8 +1054,8 @@ mod tests {
         h
     }
 
-    #[test]
-    fn cookies_are_checked_for_machine_share_host_and_expiry() {
+    #[tokio::test]
+    async fn cookies_are_checked_for_machine_share_host_and_expiry() {
         let relay = Relay::new(crate::server::RelayConfig {
             host_domain: Some("relay.test".into()),
             ..Default::default()
@@ -1024,6 +1066,7 @@ mod tests {
             email: Some("ada@example.com".into()),
             name: None,
             auth_time: None,
+            issued_at: Some(1_700_000_000),
             mfa: false,
             azp: None,
             orgs: vec![OrgClaim {
@@ -1032,53 +1075,72 @@ mod tests {
                 role: "admin",
             }],
         };
-        let host = "sabc-0123456789ab.relay.test";
-        let good = SessionClaims::new(&who, "machine-1", "sid1", host, 60);
-        let token = relay.key.sign_json(TYP_SESSION, &good);
-        let check = |token: &str, mid: &str, sid: &str, host: &str| {
-            relay.share_cookie(&cookie_headers(token), mid, sid, host)
-        };
-        // Valid for exactly this machine, share and host, and the identity
-        // (organizations included) round-trips.
-        match check(&token, "machine-1", "sid1", &host.to_uppercase()) {
-            Cookie::Valid(i) => assert_eq!(i, who),
-            other => panic!("{other:?}"),
-        }
-        for (mid, sid, host) in [
-            ("machine-2", "sid1", host),
-            ("machine-1", "sid2", host),
-            ("machine-1", "sid1", "sdef-0123456789ab.relay.test"),
-        ] {
-            assert!(
-                matches!(check(&token, mid, sid, host), Cookie::Invalid),
-                "{mid} {sid} {host}"
-            );
-        }
-        // Expired, from the future, longer than 12 hours, another type
-        // (a login code), another key.
-        let mut old = SessionClaims::new(&who, "machine-1", "sid1", host, 60);
-        old.iat -= 600;
-        old.exp -= 600;
-        let mut future = SessionClaims::new(&who, "machine-1", "sid1", host, 60);
-        future.iat += 3600;
-        future.exp += 3600;
-        let long = SessionClaims::new(&who, "machine-1", "sid1", host, SESSION_TTL_SECS + 3600);
-        for bad in [
-            relay.key.sign_json(TYP_SESSION, &old),
-            relay.key.sign_json(TYP_SESSION, &future),
-            relay.key.sign_json(TYP_SESSION, &long),
-            relay.key.sign_json(TYP_CODE, &good),
-            crate::assertion::RelayKey::generate().sign_json(TYP_SESSION, &good),
-            "garbage".to_owned(),
-        ] {
+        let checks = async {
+            let host = "sabc-0123456789ab.relay.test";
+            let good = SessionClaims::new(&who, "machine-1", "sid1", host, 60);
+            let token = relay.key.sign_json(TYP_SESSION, &good);
+            let check = |token: &str, mid: &str, sid: &str, host: &str| {
+                relay.share_cookie(&cookie_headers(token), mid, sid, host)
+            };
+            // Valid for exactly this machine, share and host, and the identity
+            // (organizations included) round-trips.
+            match check(&token, "machine-1", "sid1", &host.to_uppercase()) {
+                Cookie::Valid(i) => assert_eq!(i, who),
+                other => panic!("{other:?}"),
+            }
+            for (mid, sid, host) in [
+                ("machine-2", "sid1", host),
+                ("machine-1", "sid2", host),
+                ("machine-1", "sid1", "sdef-0123456789ab.relay.test"),
+            ] {
+                assert!(
+                    matches!(check(&token, mid, sid, host), Cookie::Invalid),
+                    "{mid} {sid} {host}"
+                );
+            }
+            // Expired, from the future, longer than 12 hours, another type
+            // (a login code), another key.
+            let mut old = SessionClaims::new(&who, "machine-1", "sid1", host, 60);
+            old.iat -= 600;
+            old.exp -= 600;
+            let mut future = SessionClaims::new(&who, "machine-1", "sid1", host, 60);
+            future.iat += 3600;
+            future.exp += 3600;
+            let long = SessionClaims::new(&who, "machine-1", "sid1", host, SESSION_TTL_SECS + 3600);
+            for bad in [
+                relay.key.sign_json(TYP_SESSION, &old),
+                relay.key.sign_json(TYP_SESSION, &future),
+                relay.key.sign_json(TYP_SESSION, &long),
+                relay.key.sign_json(TYP_CODE, &good),
+                crate::assertion::RelayKey::generate().sign_json(TYP_SESSION, &good),
+                "garbage".to_owned(),
+            ] {
+                assert!(matches!(
+                    check(&bad, "machine-1", "sid1", host),
+                    Cookie::Invalid
+                ));
+            }
             assert!(matches!(
-                check(&bad, "machine-1", "sid1", host),
-                Cookie::Invalid
+                relay.share_cookie(&HeaderMap::new(), "machine-1", "sid1", host),
+                Cookie::Absent
             ));
-        }
-        assert!(matches!(
-            relay.share_cookie(&HeaderMap::new(), "machine-1", "sid1", host),
-            Cookie::Absent
-        ));
+            // The account was erased: a sign-in from before it is no good,
+            // however new the session made from it, nor one that does not say
+            // when it was.
+            relay.grants.erase_account("ada", &[]).await.unwrap();
+            let at = |issued_at: Option<u64>| {
+                let who = Identity {
+                    issued_at,
+                    ..who.clone()
+                };
+                let c = SessionClaims::new(&who, "machine-1", "sid1", host, 60);
+                let token = relay.key.sign_json(TYP_SESSION, &c);
+                matches!(check(&token, "machine-1", "sid1", host), Cookie::Valid(_))
+            };
+            assert!(!at(who.issued_at));
+            assert!(!at(None));
+            assert!(at(Some(now_secs() + 1)), "signed up again");
+        };
+        relay.erasures.run(checks).await.unwrap();
     }
 }

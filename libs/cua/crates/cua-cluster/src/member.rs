@@ -22,6 +22,7 @@ use std::time::Duration;
 use cua_spacesd_client::{Command, ProcessEvent, ProcessRef, Replay, SpacesdClient, pb};
 use tokio_util::sync::CancellationToken;
 
+use crate::beneath;
 use crate::jobdir::{self, BARRIER, CONTROL, HEARTBEAT, JobDirs, has_barrier, run_of};
 use crate::model::JobSpec;
 use crate::node::ExecEnd;
@@ -34,7 +35,7 @@ pub struct GuestPaths {
     pub work: String,
     /// The run's data directory.
     pub data: String,
-    /// The caches (`uv/`, `python/`, `hf/` in it).
+    /// The caches ([`GuestPaths::tool_caches`] in it).
     pub cache: String,
     /// The directory with `uv` (first on `PATH`).
     pub tools: String,
@@ -58,6 +59,17 @@ impl GuestPaths {
             path: path.into(),
             python_installs: None,
         }
+    }
+
+    /// The directories in [`GuestPaths::cache`] that [`member_env`] points
+    /// the member's tools at (each one of [`jobdir::TOOL_CACHES`]).
+    pub fn tool_caches(&self) -> [&'static str; 3] {
+        let python = if self.python_installs.is_some() {
+            "python-downloads"
+        } else {
+            "python"
+        };
+        ["uv", python, "hf"]
     }
 }
 
@@ -231,7 +243,7 @@ struct LogWriter {
 
 impl LogWriter {
     fn open(path: &std::path::Path) -> std::io::Result<Self> {
-        let file = std::fs::OpenOptions::new()
+        let file = jobdir::private_file()
             .create(true)
             .append(true)
             .open(path)?;
@@ -486,16 +498,22 @@ pub fn note_routes(dirs: &JobDirs, job: &JobSpec, routed: &RoutedPeers) {
 }
 
 /// The member's result file (its tail, at most `max_output_bytes`), read
-/// on the host from its work directory.
+/// on the host from its work directory: a regular file in it, never what a
+/// link the member made names.
 pub fn read_result(dirs: &JobDirs, job: &JobSpec) -> Result<Vec<u8>, String> {
-    let p = dirs
-        .work_dir(&job.job_id, job.attempt)
-        .join(&job.result_path);
-    match std::fs::read(&p) {
-        Ok(bytes) => {
-            let keep = job.max_output_bytes as usize;
-            Ok(bytes[bytes.len().saturating_sub(keep)..].to_vec())
-        }
+    let work = dirs.work_dir(&job.job_id, job.attempt);
+    let keep = u64::from(job.max_output_bytes);
+    let read = || {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut file = beneath::open_file(&work, &job.result_path)?;
+        let size = file.metadata()?.len();
+        file.seek(SeekFrom::Start(size.saturating_sub(keep)))?;
+        let mut tail = Vec::new();
+        file.take(keep).read_to_end(&mut tail)?;
+        std::io::Result::Ok(tail)
+    };
+    match read() {
+        Ok(tail) => Ok(tail),
         // A gang's result is rank 0's: another rank need not write one.
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound
@@ -560,6 +578,46 @@ mod tests {
         assert_eq!(read_result(&dirs, &job).unwrap(), b"");
         std::fs::write(dirs.work_dir("j", 1).join("out.bin"), b"r").unwrap();
         assert_eq!(read_result(&dirs, &job).unwrap(), b"r");
+    }
+
+    /// A result is a file of the job's own work directory, and only its tail
+    /// is read.
+    #[cfg(unix)]
+    #[test]
+    fn a_result_is_never_read_from_outside_the_work_directory() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let dirs = JobDirs::new(home.path());
+        let mut job = JobSpec {
+            job_id: "j".into(),
+            attempt: 1,
+            argv: vec!["true".into()],
+            max_output_bytes: 4,
+            ..Default::default()
+        };
+        dirs.prepare(&job, false).unwrap();
+        let kept = home.path().join("kept");
+        std::fs::write(&kept, b"not the job's").unwrap();
+        let work = dirs.work_dir("j", 1);
+        symlink(&kept, work.join("link")).unwrap();
+        symlink(home.path(), work.join("dir")).unwrap();
+        let absolute = kept.display().to_string();
+        for path in [
+            &absolute,
+            "../../../kept",
+            "a/../../../../kept",
+            "link",
+            "dir/kept",
+            ".",
+        ] {
+            job.result_path = path.into();
+            let got = read_result(&dirs, &job);
+            assert!(got.is_err(), "{path}: {got:?}");
+        }
+        std::fs::create_dir(work.join("out")).unwrap();
+        std::fs::write(work.join("out/r"), b"head-tail").unwrap();
+        job.result_path = "out/r".into();
+        assert_eq!(read_result(&dirs, &job).unwrap(), b"tail");
     }
 
     /// The stream is cut while the command runs; by the time the member
@@ -739,7 +797,20 @@ mod tests {
             "/private/tmp/cua/cache/python-downloads"
         );
         assert_eq!(env["CUA_PEERS"], "10.0.0.1:47010,10.0.0.2:47010");
+        // The caches a member's Space gets are the ones its tools use.
+        for (g, env) in [
+            (&guest, member_env(&job, &guest, "container", None)),
+            (&mac, env),
+        ] {
+            let used: std::collections::BTreeSet<&str> = env
+                .values()
+                .filter_map(|v| v.strip_prefix(&format!("{}/", g.cache)))
+                .collect();
+            assert_eq!(used, g.tool_caches().into_iter().collect());
+            assert!(used.iter().all(|c| jobdir::TOOL_CACHES.contains(c)));
+        }
     }
+
     #[test]
     fn a_windows_member_joins_its_path_with_a_semicolon_and_the_others_with_a_colon() {
         assert_eq!(path_separator(r"C:\cua\tools"), ';');

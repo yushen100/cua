@@ -422,9 +422,10 @@ struct PullCancelCleanupTests {
         let vmDir = VMDirectory(Path(dir.appendingPathComponent("cux-test")))
 
         let task = Task { @MainActor in
-            try await LumeController.removingNewVMDirectoryOnCancel(vmDir) {
+            try await LumeController.removingNewVMDirectoryOnCancel(vmDir) { pulled in
                 try FileManager.default.createDirectory(
                     at: vmDir.dir.url, withIntermediateDirectories: true)
+                try pulled(vmDir)
                 try await Task.sleep(nanoseconds: 30_000_000_000)
             }
         }
@@ -443,9 +444,10 @@ struct PullCancelCleanupTests {
         let vmDir = VMDirectory(Path(dir.appendingPathComponent("cux-test")))
 
         let task = Task { @MainActor in
-            try await LumeController.removingNewVMDirectoryOnCancel(vmDir) {
+            try await LumeController.removingNewVMDirectoryOnCancel(vmDir) { pulled in
                 try FileManager.default.createDirectory(
                     at: vmDir.dir.url, withIntermediateDirectories: true)
+                try pulled(vmDir)
                 withUnsafeCurrentTask { $0?.cancel() }
             }
         }
@@ -463,7 +465,8 @@ struct PullCancelCleanupTests {
             at: vmDir.dir.url, withIntermediateDirectories: true)
 
         let task = Task { @MainActor in
-            try await LumeController.removingNewVMDirectoryOnCancel(vmDir) {
+            try await LumeController.removingNewVMDirectoryOnCancel(vmDir) { pulled in
+                try pulled(vmDir)
                 try await Task.sleep(nanoseconds: 30_000_000_000)
             }
         }
@@ -488,7 +491,7 @@ struct PullRouteTests {
         throws -> HTTPRequest
     {
         HTTPRequest(
-            method: method, path: path, headers: ["Content-Type": "application/json"],
+            method: method, path: path, headers: testAPIHeaders,
             body: try body.map { try JSONSerialization.data(withJSONObject: $0) })
     }
 
@@ -527,7 +530,7 @@ struct PullRouteTests {
         let task = await startFakePull(name: name, scratch: scratch)
         defer { task.cancel() }
 
-        let server = Server(port: 0)
+        let server = Server(port: 0, apiToken: testAPIToken)
         let response = try await server.handleRequest(try request("GET", "/lume/vms/\(name)"))
         #expect(response.statusCode == .ok)
         let body = try json(response)
@@ -542,7 +545,7 @@ struct PullRouteTests {
     @Test("cancel with nothing running is a 404")
     func cancelNothing() async throws {
         let name = "pull-none-\(UUID().uuidString)"
-        let server = Server(port: 0)
+        let server = Server(port: 0, apiToken: testAPIToken)
         let response = try await server.handleRequest(
             try request("POST", "/lume/pull/cancel", ["name": name]))
         #expect(response.statusCode == .notFound)
@@ -558,7 +561,7 @@ struct PullRouteTests {
         let scratch = try temporaryDirectory("cancel-route")
         defer { try? FileManager.default.removeItem(at: scratch) }
         let task = await startFakePull(name: name, scratch: scratch)
-        let server = Server(port: 0)
+        let server = Server(port: 0, apiToken: testAPIToken)
 
         let response = try await server.handleRequest(
             try request("POST", "/lume/pull/cancel", ["name": name]))
@@ -613,7 +616,7 @@ struct PullRouteTests {
         // A task that never ends by itself (finish comes from `release`).
         await tracker.attach(Task.detached {}, name: name, token: token)
 
-        let server = Server(port: 0)
+        let server = Server(port: 0, apiToken: testAPIToken)
         let response = try await server.handlePullCancel(
             try JSONSerialization.data(withJSONObject: ["name": name]), timeout: 0.3)
         #expect(response.statusCode == .internalServerError)
