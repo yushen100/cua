@@ -61,7 +61,9 @@ pub fn desktop_state_input(
 ) -> Result<cua_driver_contract::GetDesktopStateInput, ToolResult> {
     use cua_driver_contract::{GetDesktopStateInput, ToolInput};
     let input: GetDesktopStateInput = parse_typed_input(GetDesktopStateInput::TOOL_NAME, args)?;
-    input.validate().map_err(ToolResult::error)?;
+    input.validate().map_err(|detail| {
+        crate::os::Refusal::new(crate::os::RefusalCode::InvalidArguments, detail)
+    })?;
     Ok(input)
 }
 
@@ -106,7 +108,7 @@ pub fn parse_legacy_click_input(
     parse_typed_input("click", Value::Object(projected))
 }
 
-/// A hover must never silently ignore a click argument or a capture binding. Only an explicit desktop target can move the real pointer.
+/// A hover must never silently ignore a click argument. Only an explicit desktop target can move the real pointer.
 pub fn hover_point(args: &Value) -> Result<(f64, f64), ToolResult> {
     let x = args.require_f64("x")?;
     let y = args.require_f64("y")?;
@@ -116,7 +118,7 @@ pub fn hover_point(args: &Value) -> Result<(f64, f64), ToolResult> {
         "modifiers",
         "element_token",
         "element_index",
-        "capture_id",
+        "hold",
         "action",
         "debug_image_out",
         "coordinate_frame",
@@ -126,8 +128,9 @@ pub fn hover_point(args: &Value) -> Result<(f64, f64), ToolResult> {
         || args.get("pid").is_some() != args.get("window_id").is_some()
     {
         return Err(ToolResult::error(
-            "Hover requires x and y, without a click count, modifiers, element action or capture binding."
-        ).with_structured(serde_json::json!({"code":"invalid_arguments"})));
+            "Hover requires x and y, without a click count, modifiers, hold or element action.",
+        )
+        .with_structured(serde_json::json!({"code":"invalid_arguments"})));
     }
     Ok((x, y))
 }

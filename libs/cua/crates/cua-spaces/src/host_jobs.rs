@@ -1126,6 +1126,23 @@ impl JobExecutor for SpacesExecutor {
     }
 }
 
+/// The bytes of a stream or result file handed on for `job`: one more than
+/// it may deliver, so the runner's own cut ([`cua_cluster::model::tail`])
+/// sees that there was more and says so.
+fn kept_bytes(job: &JobSpec) -> usize {
+    (job.max_output_bytes as usize).saturating_add(1)
+}
+
+/// Appends `data` to `buf`, dropping the start once it holds more than twice
+/// `keep`; the last `keep` bytes always stay.
+fn push_tail(buf: &mut Vec<u8>, data: &[u8], keep: usize) {
+    buf.extend_from_slice(data);
+    if buf.len() > keep.saturating_mul(2) {
+        let cut = buf.len() - keep;
+        buf.drain(..cut);
+    }
+}
+
 /// Runs `job`'s command through a Space's cua-spacesd, keeping the tail of
 /// each stream in `out`; stops it on `cancel` or after its timeout (the
 /// guest's own timeout first, this one as the backstop). For elastic
@@ -1147,14 +1164,7 @@ pub async fn run_command(
         Ok(h) => h,
         Err(e) => return ExecEnd::Error(format!("the command did not start: {e}")),
     };
-    let max = job.max_output_bytes as usize;
-    let keep = |buf: &mut Vec<u8>, data: &[u8]| {
-        buf.extend_from_slice(data);
-        if buf.len() > 2 * max {
-            let cut = buf.len() - max;
-            buf.drain(..cut);
-        }
-    };
+    let keep = kept_bytes(job);
     let deadline = tokio::time::Instant::now() + timeout + Duration::from_secs(30);
     loop {
         let event = tokio::select! {
@@ -1169,9 +1179,9 @@ pub async fn run_command(
             }
         };
         match event {
-            Ok(Some(ProcessEvent::Stdout { data, .. })) => keep(&mut out.stdout, &data),
-            Ok(Some(ProcessEvent::Stderr { data, .. })) => keep(&mut out.stderr, &data),
-            Ok(Some(ProcessEvent::Pty { data, .. })) => keep(&mut out.stdout, &data),
+            Ok(Some(ProcessEvent::Stdout { data, .. })) => push_tail(&mut out.stdout, &data, keep),
+            Ok(Some(ProcessEvent::Stderr { data, .. })) => push_tail(&mut out.stderr, &data, keep),
+            Ok(Some(ProcessEvent::Pty { data, .. })) => push_tail(&mut out.stdout, &data, keep),
             Ok(Some(ProcessEvent::Exit(status))) => {
                 if status.timed_out {
                     return ExecEnd::TimedOut;
@@ -1196,15 +1206,11 @@ pub async fn run_command(
     }
 }
 
-/// Reads `job`'s result file (its tail) into `out`, through the sandbox's
-/// cua-spacesd (elastic providers' sandboxes).
+/// Reads `job`'s result file (its tail, [`kept_bytes`]) into `out`, through
+/// the sandbox's cua-spacesd (elastic providers' sandboxes).
 pub async fn read_result(client: &SpacesdClient, job: &JobSpec, out: &mut ExecOutcome) {
-    match client.download(&job.result_path).await {
-        Ok(bytes) => {
-            let max = job.max_output_bytes as usize;
-            let start = bytes.len().saturating_sub(max);
-            out.result = bytes[start..].to_vec();
-        }
+    match crate::bounded::read_tail(client, &job.result_path, kept_bytes(job)).await {
+        Ok(tail) => out.result = tail,
         Err(e) => out.result_error = Some(format!("result file {}: {e}", job.result_path)),
     }
 }
@@ -1447,5 +1453,118 @@ mod member_size_tests {
             ..gpu
         };
         assert_eq!(member_size(&big, true), (8, 32768));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod result_tests {
+    use super::*;
+
+    /// A guest whose spacesd is `guest`, behind a proxy that counts the
+    /// bytes this host received.
+    pub(crate) async fn metered(
+        guest: std::net::SocketAddr,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = received.clone();
+        tokio::spawn(async move {
+            while let Ok((host, _)) = listener.accept().await {
+                let count = count.clone();
+                let guest = tokio::net::TcpStream::connect(guest).await.unwrap();
+                let (mut from_host, mut to_host) = host.into_split();
+                let (mut from_guest, mut to_guest) = guest.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut from_host, &mut to_guest).await;
+                });
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    while let Ok(n @ 1..) = from_guest.read(&mut buf).await {
+                        count.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                        if to_host.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (url, received)
+    }
+
+    #[tokio::test]
+    async fn only_the_tail_of_a_result_file_leaves_the_guest() {
+        let guest = cua_spacesd_client::testing::MockServer::start(Default::default()).await;
+        let mut file = vec![b'x'; 24 << 20];
+        file.extend_from_slice(b"the end");
+        guest.state.put_file("/r", file);
+        guest.state.put_file("/short", b"all of it".to_vec());
+        let (url, received) = metered(guest.addr).await;
+        let client = SpacesdClient::connect(cua_spacesd_client::ConnectOptions::new(
+            cua_spacesd_client::Endpoint::parse(&url).unwrap(),
+        ))
+        .await
+        .unwrap();
+        let read = |path: &str, max_output_bytes: u32| {
+            let job = JobSpec {
+                result_path: path.into(),
+                max_output_bytes,
+                ..Default::default()
+            };
+            let client = client.clone();
+            async move {
+                let mut out = ExecOutcome {
+                    end: ExecEnd::Exited(0),
+                    stdout: vec![],
+                    stderr: vec![],
+                    result: vec![],
+                    result_error: None,
+                    create_ms: 0,
+                    run_ms: 0,
+                    delete_ms: 0,
+                };
+                read_result(&client, &job, &mut out).await;
+                (String::from_utf8(out.result).unwrap(), out.result_error)
+            }
+        };
+        // One byte more than the job may deliver: the runner cuts it and
+        // reports the cut.
+        let cut = |(text, _): (String, Option<String>), max: usize| {
+            let (kept, truncated) = cua_cluster::model::tail(text.into_bytes(), max);
+            (String::from_utf8(kept).unwrap(), truncated)
+        };
+        let long = read("/r", 9).await;
+        assert_eq!(long, ("xxxthe end".into(), None));
+        assert_eq!(cut(long, 9), ("xxthe end".into(), true));
+        assert_eq!(cut(read("/r", 0).await, 0), (String::new(), true));
+        // A file that fits exactly is whole.
+        assert_eq!(cut(read("/short", 9).await, 9), ("all of it".into(), false));
+        assert_eq!(read("/short", 1024).await, ("all of it".into(), None));
+        let (none, error) = read("/missing", 9).await;
+        assert!(none.is_empty() && error.unwrap().contains("/missing"));
+        let received = received.load(Ordering::SeqCst);
+        assert!(received < 1 << 20, "{received} bytes for a 9 byte tail");
+    }
+
+    /// Output whose start was dropped is reported as cut, also when the
+    /// stream ends right after the drop.
+    #[test]
+    fn output_that_lost_its_start_is_reported_as_cut() {
+        let job = JobSpec {
+            max_output_bytes: 4,
+            ..Default::default()
+        };
+        let run = |chunks: &[&[u8]]| {
+            let mut buf = vec![];
+            for c in chunks {
+                push_tail(&mut buf, c, kept_bytes(&job));
+            }
+            assert!(buf.len() <= 2 * kept_bytes(&job));
+            cua_cluster::model::tail(buf, 4)
+        };
+        assert_eq!(run(&[b"0123456789ab"]), (b"89ab".to_vec(), true));
+        assert_eq!(run(&[b"01234567", b"89ab"]), (b"89ab".to_vec(), true));
+        assert_eq!(run(&[b"01", b"23"]), (b"0123".to_vec(), false));
     }
 }

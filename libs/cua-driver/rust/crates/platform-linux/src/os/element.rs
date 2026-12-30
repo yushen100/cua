@@ -10,7 +10,7 @@ use super::{
 use crate::{
     atspi::{snapshot::CachedElement, TokenElement},
     input::{action::spawn_blocking_bounded, Request},
-    registry::ToolState,
+    registry::State,
     wayland,
 };
 use anyhow::Result;
@@ -18,7 +18,7 @@ use cua_driver_core::{
     command::Call,
     desktop_state::{spawn_blocking, Window},
     element_token::ResolvedElement,
-    os_backend::{Refusal, RefusalCode},
+    os::{Refusal, RefusalCode},
     screen_lock::LockScope,
 };
 
@@ -146,7 +146,7 @@ pub(crate) async fn screen_point(xid: u64, (x, y): (f64, f64)) -> Option<(f64, f
 }
 
 pub(crate) fn screenshot_scale(
-    state: &ToolState,
+    state: &State,
     call: &Call,
     pid: u32,
     window_id: Option<u64>,
@@ -216,16 +216,17 @@ pub(crate) async fn refuse_if_disabled(
     Err(Refusal::new(RefusalCode::ElementDisabled, detail).target(pid, window))
 }
 
-/// The compositor snapshot a desktop-scope action is addressed in. One
-/// snapshot converts the action's points, places the overlay and sizes the
-/// virtual pointer, so they cannot disagree about the monitor layout.
-pub(crate) async fn desktop_input_space() -> Result<wayland::DesktopInputSpace, Refusal> {
-    let read = spawn_blocking(|| {
+/// Validate global points and size the virtual pointer from one layout.
+pub(crate) async fn desktop_input_space(
+    call: &cua_driver_core::command::Call,
+) -> Result<wayland::DesktopInputSpace, Refusal> {
+    let named = call.display_id() != "primary";
+    let read = spawn_blocking(move || {
         crate::interaction::admit_lock(LockScope::DesktopInput, None)?;
         if !wayland::is_wayland() {
             return Ok(wayland::DesktopInputSpace::default());
         }
-        wayland::DesktopInputSpace::current()
+        wayland::DesktopInputSpace::for_display(named)
     });
     worked(read.await)
 }
@@ -281,7 +282,7 @@ pub(crate) async fn focus_element(element: TokenElement) -> Result<(), Refusal> 
 /// pixels need this session's screenshot of the window, so a point read off
 /// no screenshot is refused instead of clicking an arbitrary spot.
 pub(crate) fn nested_inject_focus_point(
-    state: &ToolState,
+    state: &State,
     call: &Call,
     pid: u32,
     window_id: u64,
@@ -296,7 +297,7 @@ pub(crate) fn nested_inject_focus_point(
 #[cfg(test)]
 #[test]
 fn nested_inject_focus_point_maps_screenshot_pixels_or_refuses() {
-    let state = ToolState::new();
+    let state = State::new();
     let call = Call::default();
     let refusal = nested_inject_focus_point(&state, &call, 41, 9, (387.0, 133.5))
         .expect_err("a point read off no screenshot must not be clicked");
@@ -321,7 +322,7 @@ fn nested_inject_focus_point_maps_screenshot_pixels_or_refuses() {
 /// without changing the compositor's focused toplevel: a private per-surface
 /// left click, mapped by [`nested_inject_focus_point`].
 pub(crate) async fn focus_nested_point(
-    state: &ToolState,
+    state: &State,
     call: &Call,
     pid: u32,
     window_id: u64,

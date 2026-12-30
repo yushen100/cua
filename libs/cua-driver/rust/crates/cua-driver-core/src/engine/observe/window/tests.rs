@@ -8,18 +8,20 @@ use super::*;
 use crate::{
     accessibility::{Frame, Node, TreeText},
     action_record::ActionTransport,
-    browser::platform::BrowserPlatform,
     capture_runtime::CaptureService,
-    image_utils::{CapturedImage, RgbaFrame},
+    image_utils::RgbaFrame,
     observations::{Observations, ReadLog},
-    os_backend::*,
+    os::*,
     recording::{EvidenceSource, StateCaptureBudget},
     screen_lock::{admit, LockScope, LockState},
     snapshot_test_support::Payload,
     walk_budget::WalkOutcome,
+    wire::Operation,
 };
+use crate::{protocol::ToolResult, walk_defaults::WalkLimits};
 use async_trait::async_trait;
 use cua_driver_contract::{AgentOverlayCapture, Platform};
+use serde_json::{json, Value};
 use std::sync::{Barrier, Mutex};
 
 const LINUX: char = 'l';
@@ -35,12 +37,19 @@ const WINDOW: WindowTarget = WindowTarget {
 const SESSION: &str = "reader";
 
 type Shot = Result<WindowShot, Refusal>;
+type CaptureRecordingHook = Arc<dyn Fn(&ShotRecorder) -> ShotRead + Send + Sync>;
 
 pub(crate) struct Desktop {
+    pub generation: std::sync::atomic::AtomicU64,
+    pub displays: Mutex<Display>,
     locked: bool,
+    session_locked: std::sync::atomic::AtomicBool,
     verified: bool,
     /// What captures give in turn. The last one repeats.
     shots: Vec<fn() -> Shot>,
+    /// Optional custom hook for `capture_window_recording` (used to emit
+    /// incremental attempts before blocking past the outer timeout).
+    capture_recording: Option<CaptureRecordingHook>,
     taken: Mutex<usize>,
     /// The timeout of each walk.
     walks: Mutex<Vec<u64>>,
@@ -56,9 +65,19 @@ pub(crate) struct Desktop {
 impl Default for Desktop {
     fn default() -> Self {
         Self {
+            generation: Default::default(),
+            displays: Mutex::new(Display {
+                width: 8,
+                height: 4,
+                unit: "points",
+                scale: 1.,
+                monitors: None,
+            }),
             locked: false,
+            session_locked: Default::default(),
             verified: true,
             shots: vec![|| Ok(image())],
+            capture_recording: None,
             taken: Mutex::default(),
             walks: Mutex::default(),
             walk_time: Duration::ZERO,
@@ -83,21 +102,8 @@ impl<const OS: char> Default for Fake<OS> {
     }
 }
 
-impl Verified for WindowTarget {
-    fn target(&self) -> WindowTarget {
-        *self
-    }
-    fn process_instance(&self) -> Option<u64> {
-        Some(1)
-    }
-}
-
 impl<const OS: char> EvidenceSource for Fake<OS> {
-    fn screenshot(
-        &self,
-        window: Option<u64>,
-        pid: Option<i64>,
-    ) -> Result<CapturedImage, &'static str> {
+    fn screenshot(&self, window: Option<u64>, pid: Option<i64>) -> Result<RgbaFrame, &'static str> {
         if (window, pid) != (Some(9), Some(4)) || self.snapshots().revision((4, 9)).is_none() {
             return Err(crate::recording::TARGET_UNAVAILABLE);
         }
@@ -107,23 +113,19 @@ impl<const OS: char> EvidenceSource for Fake<OS> {
         self.snapshots().revision((4, 9))?;
         Some(br#"{"element_count":1}"#.to_vec())
     }
-    fn element(&self, pid: i64, args: &Value, click: bool) -> Option<(u64, Option<(f64, f64)>)> {
+    fn element(
+        &self,
+        address: crate::recording::ElementAddress<'_>,
+        click: bool,
+    ) -> Option<(u64, Option<(f64, f64)>)> {
         crate::recording::recorded_element(
             self.snapshots(),
-            pid as i32,
-            args,
+            address,
             click && self.0.acts.semantic_click.is_none(),
             |_, _, row| Some((row as f64, 3.0)),
         )
     }
-    fn pixel_point(
-        &self,
-        _: &Value,
-        _: Option<u64>,
-        _: Option<i64>,
-        x: f64,
-        y: f64,
-    ) -> Option<(f64, f64)> {
+    fn pixel_point(&self, _: Option<u64>, _: Option<i64>, x: f64, y: f64) -> Option<(f64, f64)> {
         // The recorded image starts one pixel to the left of the window.
         self.snapshots().revision((4, 9))?;
         Some((x + 1.0, y))
@@ -131,7 +133,7 @@ impl<const OS: char> EvidenceSource for Fake<OS> {
 }
 
 #[async_trait]
-impl<const OS: char> OsBackend for Fake<OS> {
+impl<const OS: char> Os for Fake<OS> {
     const FRAME_ROUTE: ActionTransport = ActionTransport::MacosAxWindowFrame;
     fn capabilities(&self) -> OsCapabilities {
         OsCapabilities::of(Self::PLATFORM)
@@ -145,14 +147,24 @@ impl<const OS: char> OsBackend for Fake<OS> {
         max_elements: 20,
         max_depth: None,
     };
+    fn independent_window_input(&self, _: crate::os::WindowInput) -> bool {
+        Self::PLATFORM == Platform::Windows
+    }
+    fn window_turn(&self, window_id: u64) -> Option<u64> {
+        (Self::PLATFORM == Platform::Windows).then_some(window_id)
+    }
     type Snapshot = Payload;
-    fn scoped(&self, store: Arc<Observations<Payload>>, captures: Arc<CaptureService>) -> Self {
+    fn bind(&self, store: Arc<Observations<Payload>>, captures: Arc<CaptureService>) -> Self {
         Self(self.0.clone(), store, captures)
     }
     fn snapshots(&self) -> &Observations<Payload> {
         &self.1
     }
-    type VerifiedWindow = WindowTarget;
+    type Window = WindowTarget;
+    const PROBES: WindowProbes<Self::Window> = WindowProbes {
+        process_instance: |_| Some(1),
+        ..WindowProbes::NONE
+    };
     fn verify_window(&self, target: WindowTarget) -> Result<WindowTarget, Refusal> {
         let missing = || Refusal::new(RefusalCode::WindowNotFound, "no such window");
         self.0.verified.then_some(target).ok_or_else(missing)
@@ -162,7 +174,7 @@ impl<const OS: char> OsBackend for Fake<OS> {
         self.0.walks.lock().unwrap().push(walk.timeout_ms);
         std::thread::sleep(self.0.walk_time);
         RawTree {
-            nodes: Box::new(TwoRows),
+            nodes: TreeRows::fixed(two_rows(), Some(0)),
             snapshot: self.0.bound.then(|| Payload(vec![1])),
             text: self.tree_text(),
             walk: WalkOutcome {
@@ -195,6 +207,21 @@ impl<const OS: char> OsBackend for Fake<OS> {
             attempts: vec![attempt],
         }
     }
+    fn capture_window_recording(
+        &self,
+        window: &WindowTarget,
+        request: ShotRequest,
+        recorder: &ShotRecorder,
+    ) -> ShotRead {
+        if let Some(hook) = &self.0.capture_recording {
+            return hook(recorder);
+        }
+        let read = self.capture_window(window, request);
+        for attempt in &read.attempts {
+            recorder.record(attempt.clone());
+        }
+        read
+    }
     fn window_facts(&self, _: &WindowTarget) -> Result<WindowFacts, Refusal> {
         Ok(WindowFacts {
             app: "Editor".to_owned(),
@@ -217,11 +244,28 @@ impl<const OS: char> OsBackend for Fake<OS> {
             },
         })
     }
-    fn window_image_cap(&self, _: Option<&str>) -> u32 {
-        4
+    fn image_limits(&self, _: Option<&str>) -> ImageLimits {
+        ImageLimits {
+            window: 4,
+            desktop: 0,
+        }
+    }
+    fn window_action_size(&self, _: WindowTarget) -> Result<(u32, u32), Refusal> {
+        Ok((8, 4))
     }
     fn captures(&self) -> Option<&CaptureService> {
         Some(&self.2)
+    }
+    fn lock_state(&self) -> LockState {
+        if self
+            .0
+            .session_locked
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            LockState::Locked("fixture locked".into())
+        } else {
+            LockState::Unlocked
+        }
     }
     fn admit_capture(&self) -> anyhow::Result<()> {
         let state = LockState::Locked("the screen is locked".into());
@@ -231,17 +275,48 @@ impl<const OS: char> OsBackend for Fake<OS> {
         }
     }
 
-    fn processes(&self) -> &dyn BrowserPlatform {
-        unimplemented!()
+    async fn processes(&self, pid: i64) -> Option<crate::browser::ProcessFingerprint> {
+        Some(crate::browser::ProcessFingerprint {
+            pid,
+            start_time: Some(self.0.generation.load(std::sync::atomic::Ordering::Acquire)),
+            executable: None,
+        })
     }
     fn applications(&self) -> AppList {
         unimplemented!()
     }
     async fn launch(&self, _: Launch) -> Result<Launched, Refusal> {
-        unimplemented!()
+        Ok(Launched {
+            pid: Some(42),
+            running: Some(true),
+            ..Default::default()
+        })
     }
     fn terminate(&self, _: u32) -> Result<Terminated, Refusal> {
         unimplemented!()
+    }
+    fn window_owner(&self, id: u64) -> Option<u32> {
+        (id == 9).then_some(4)
+    }
+    fn app_identifiers(&self, pid: u32, _: Option<u64>) -> Vec<String> {
+        if pid == 4 {
+            vec!["org.keepassxc.KeePassXC".into()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn frontmost(&self) -> crate::active_context::Frontmost {
+        crate::active_context::Frontmost {
+            context: crate::ActiveContext {
+                frontmost_pid: Some(4),
+                frontmost_window_id: Some(9),
+                bundle_id: Some("org.keepassxc.KeePassXC".into()),
+                window_title: Some("private vault".into()),
+                url_or_document: Some("file:///private-vault".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
     }
     fn windows(&self, _: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
         unimplemented!()
@@ -249,22 +324,106 @@ impl<const OS: char> OsBackend for Fake<OS> {
     async fn bring_forward(&self, _: &ActivateWindow) -> Result<Activation, Refusal> {
         unimplemented!()
     }
+    async fn click(&self, mut input: Input<Self, Click>) -> Sent {
+        if input.call.capture_id.is_some() {
+            input.point = Some(input.admit_pixels(self, false, &[]).await?.point())
+        }
+        self.send_click(input).await
+    }
+    async fn aim_button(&self, input: Input<Self, Click>) -> Result<Button, Refusal> {
+        let receiver = input.window_id.unwrap();
+        let at = if input.call.capture_id.is_some() {
+            input.admit_pixels(self, false, &[]).await?.point()
+        } else {
+            input.point.unwrap_or_default()
+        };
+        self.0.acts.aimed.lock().unwrap().push(at);
+        Ok(Button::new(
+            WindowTarget::new(input.pid, receiver),
+            receiver,
+            input.action.button,
+            at,
+            at,
+        ))
+    }
+    fn pointer_down(&self, b: &Button) -> Sent {
+        let sent = self.0.acts.send(
+            format!("down {}", b.name),
+            crate::action_record::ActualDelivery::Background,
+        )?;
+        if self.0.acts.uncertain_press {
+            Err(sent.lost("lost press reply"))
+        } else {
+            Ok(sent)
+        }
+    }
+    fn pointer_up(&self, b: &Button) -> Sent {
+        if self
+            .0
+            .acts
+            .refuse_release_once
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(Refusal::failed("receiver not ready"));
+        }
+        self.0.acts.send(
+            format!("up {}", b.name),
+            crate::action_record::ActualDelivery::Background,
+        )
+    }
+    async fn hover(&self, input: Input<Self, Hover>) -> Sent {
+        self.send_hover(input).await
+    }
+    async fn drag(&self, input: Input<Self, Drag>) -> Sent {
+        self.send_drag(input).await
+    }
+    async fn scroll(&self, input: Input<Self, Scroll>) -> Sent {
+        self.send_scroll(input).await
+    }
+    async fn key(&self, input: Input<Self, Key>) -> Sent {
+        self.send_key(input).await
+    }
+    async fn type_text(&self, input: Input<Self, Text>) -> Sent {
+        self.send_text(input).await
+    }
+    async fn set_value(&self, input: Input<Self, String>) -> Sent {
+        self.send_value(input).await
+    }
+    async fn invoke_menu(&self, input: Menu) -> Sent {
+        self.send_menu(input).await
+    }
+    fn after_release(guard: &Self::ForegroundGuard) -> AfterRelease {
+        guard.after()
+    }
     type Front = &'static str;
     type ForegroundGuard = crate::engine::act::tests::Guard;
     fn acquire_foreground(&self, front: &'static str) -> Result<Self::ForegroundGuard, Refusal> {
         self.0.acts.acquire(front)
     }
-    fn set_frame(&self, _: &Self::VerifiedWindow, _: Rect) -> Result<FrameReadback, Refusal> {
+    fn set_frame(&self, _: &Self::Window, _: Rect) -> Result<FrameReadback, Refusal> {
         unimplemented!()
     }
-    fn capture_display(&self, _: u32) -> Result<RawDesktop, Refusal> {
-        unimplemented!()
+    fn capture_display(&self, display_id: Option<&str>, _: u32) -> Result<RawDesktop, Refusal> {
+        let frame = self.display()?.frame(display_id)?;
+        Ok(RawDesktop {
+            display_id: display_id.unwrap_or("primary").into(),
+            origin: frame.origin,
+            capture: image().pixels,
+            screen: frame.screen,
+            scale: Some(frame.scale),
+            overlay: AgentOverlayCapture::not_present(),
+            detail: DesktopDetail::Display,
+        })
     }
     fn display(&self) -> Result<Display, Refusal> {
-        unimplemented!()
+        Ok(self.0.displays.lock().unwrap().clone())
     }
     fn pointer(&self) -> Result<Option<Pointer>, Refusal> {
-        unimplemented!()
+        Ok(Some(Pointer {
+            x: 10,
+            y: 2,
+            source: PointerSource::Os,
+        }))
     }
     async fn cursor(&self, _: CursorCommand) -> Result<CursorAnswer, Refusal> {
         unimplemented!()
@@ -275,29 +434,22 @@ impl<const OS: char> OsBackend for Fake<OS> {
 }
 
 /// Two rows, one of them actionable.
-struct TwoRows;
-
-impl NativeTree for TwoRows {
-    fn rows(&self) -> Box<dyn Iterator<Item = Node<'_>> + '_> {
-        let button = Node {
-            index: Some(0),
-            role: "button",
-            name: Some("OK"),
-            title: Some("OK"),
-            label: Some("OK"),
-            frame: Some(Frame::Pixels(12, 22, 4, 2)),
-            ..Default::default()
-        };
-        let label = Node {
-            role: "label",
-            label: Some("Ready"),
-            ..Default::default()
-        };
-        Box::new([button, label].into_iter())
-    }
-    fn focused(&self) -> Option<usize> {
-        Some(0)
-    }
+fn two_rows() -> Vec<Node<'static>> {
+    let button = Node {
+        index: Some(0),
+        role: "button",
+        name: Some("OK"),
+        title: Some("OK"),
+        label: Some("OK"),
+        frame: Some(Frame::Pixels(12, 22, 4, 2)),
+        ..Default::default()
+    };
+    let label = Node {
+        role: "label",
+        label: Some("Ready"),
+        ..Default::default()
+    };
+    vec![button, label]
 }
 
 fn source(platform: Platform) -> TreeSource {
@@ -324,11 +476,12 @@ fn source(platform: Platform) -> TreeSource {
 fn image() -> WindowShot {
     WindowShot {
         pixels: RawCapture {
-            image: CapturedImage::Rgba(RgbaFrame {
+            image: RgbaFrame {
                 width: 8,
                 height: 4,
-                rgba: vec![0x5a; 8 * 4 * 4],
-            }),
+                format: Default::default(),
+                pixels: vec![0x5a; 8 * 4 * 4],
+            },
             native: (8, 4),
         },
         extent: Extent::At(Frame::Pixels(10, 20, 8, 4)),
@@ -359,8 +512,8 @@ impl<const OS: char> Fake<OS> {
     }
 
     fn tree_text(&self) -> TreeText {
-        let rows: Vec<_> = TwoRows
-            .rows()
+        let rows: Vec<_> = two_rows()
+            .into_iter()
             .take(1)
             .map(|row| (0, row.text(Self::PLATFORM)))
             .collect();
@@ -381,7 +534,7 @@ impl<const OS: char> Fake<OS> {
         if args["session"].is_null() {
             args["session"] = json!(SESSION);
         }
-        let tool = TestOperation::new(self.clone(), Operation::Window);
+        let tool = crate::wire::TestOperation::new(self.clone(), Operation::Window);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let answer = runtime.block_on(tool.invoke(args));
         // A native call that is still running keeps its thread.
@@ -558,6 +711,136 @@ fn the_tree_and_the_pixels_are_read_at_the_same_time() {
     assert_eq!(data["screenshot_width"], 4);
 }
 
+#[tokio::test]
+async fn embedded_window_reads_keep_the_native_buffer_and_the_action_coordinate_space() {
+    use crate::{desktop_state::Dispatch, image_utils::PixelFormat};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let address = Arc::new(AtomicUsize::new(0));
+    let captured = address.clone();
+    let os = Fake::<LINUX>::on(Desktop {
+        capture_recording: Some(Arc::new(move |_| {
+            let mut shot = image();
+            shot.pixels.image.format = PixelFormat::Bgrx8;
+            captured.store(
+                shot.pixels.image.pixels.as_ptr() as usize,
+                Ordering::Relaxed,
+            );
+            Ok(shot).into()
+        })),
+        ..Desktop::default()
+    });
+    let tool = crate::wire::TestOperation::new(os.clone(), Operation::Window);
+    let args = json!({"session": SESSION, "pid": 4, "window_id": 9, "max_image_dimension": 8});
+    let (result, frame) = Dispatch::with_window_frame(tool.invoke(args.clone())).await;
+    let frame = frame.unwrap();
+    assert_eq!(
+        frame.pixels.as_ptr() as usize,
+        address.load(Ordering::Relaxed)
+    );
+    assert_eq!(frame.format, PixelFormat::Bgrx8);
+    assert_eq!(frame.dimensions().unwrap(), (8, 4));
+    assert_eq!(os.frame(), Ok(1.0));
+    let reply = serde_json::to_value(result).unwrap();
+    assert!(!parts(&reply).iter().any(|part| part.starts_with("<image/")));
+    let data = &reply["structuredContent"];
+    assert_eq!(data["screenshot_frame_valid"], true);
+    assert_eq!(data["screenshot_width"], 8);
+    assert!(data.get("capture_id").is_none());
+
+    let mut preview = args.clone();
+    preview["display_only"] = json!(true);
+    preview["include_accessibility_tree"] = json!(false);
+    preview["max_image_dimension"] = json!(4);
+    let (result, frame) = Dispatch::with_window_frame(tool.invoke(preview)).await;
+    assert_eq!(frame.unwrap().dimensions().unwrap(), (4, 2));
+    assert_eq!(result.structured_content.unwrap()["display_only"], true);
+    assert_eq!(os.frame(), Ok(1.0));
+
+    // A later ordinary call on this same task still gets an actionable PNG.
+    let wire = serde_json::to_value(tool.invoke(args).await).unwrap();
+    assert!(parts(&wire).iter().any(|part| part == "<image/png>"));
+    assert!(wire["structuredContent"]["capture_id"].is_string());
+}
+
+#[tokio::test]
+async fn embedded_window_reads_respect_capture_admission_and_explicit_file_output() {
+    use crate::desktop_state::Dispatch;
+    let args =
+        json!({"session": SESSION, "pid": 4, "window_id": 9, "include_accessibility_tree":false});
+    let locked = Fake::<MACOS>::on(Desktop {
+        locked: true,
+        ..Desktop::default()
+    });
+    let tool = crate::wire::TestOperation::new(locked, Operation::Window);
+    let (refused, frame) = Dispatch::with_window_frame(tool.invoke(args.clone())).await;
+    assert_eq!(refused.is_error, Some(true));
+    assert!(frame.is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("window.png");
+    let mut file = args;
+    file["screenshot_out_file"] = json!(path);
+    let tool = crate::wire::TestOperation::new(Fake::<WINDOWS>::default(), Operation::Window);
+    let (reply, frame) = Dispatch::with_window_frame(tool.invoke(file)).await;
+    assert!(frame.is_none());
+    assert!(reply.structured_content.unwrap()["capture_id"].is_string());
+    assert_eq!(
+        RgbaFrame::from_png(&std::fs::read(path).unwrap())
+            .unwrap()
+            .dimensions()
+            .unwrap(),
+        (4, 2)
+    );
+}
+
+#[tokio::test]
+async fn binary_transport_keeps_registry_bytes_and_does_not_publish_refused_frames() {
+    use crate::desktop_state::Dispatch;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let args =
+        json!({"session":SESSION, "pid":4, "window_id":9, "include_accessibility_tree":false});
+    let tool = crate::wire::TestOperation::new(Fake::<MACOS>::default(), Operation::Window);
+    for format in ["png", "jpeg"] {
+        let mut request = args.clone();
+        request["screenshot_format"] = json!(format);
+        let (result, attachment) =
+            Dispatch::with_binary_screenshot(tool.invoke(request.clone())).await;
+        let attachment = attachment.unwrap();
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["capture_id"].is_string(), format == "png");
+        assert_eq!(
+            data["screenshot_mime_type"],
+            attachment.encoding.mime_type()
+        );
+        assert_eq!((attachment.width, attachment.height), (4, 2));
+        let image = |result: Vec<crate::protocol::Content>| {
+            result
+                .into_iter()
+                .find_map(|part| match part {
+                    crate::protocol::Content::Image { data, .. } => Some(data),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(image(result.content).is_empty());
+        assert_eq!(
+            image(tool.invoke(request).await.content),
+            STANDARD.encode(attachment.bytes)
+        );
+    }
+    let tool = crate::wire::TestOperation::new(
+        Fake::<LINUX>::on(Desktop {
+            locked: true,
+            ..Desktop::default()
+        }),
+        Operation::Window,
+    );
+    let (refused, attachment) = Dispatch::with_binary_screenshot(tool.invoke(args)).await;
+    assert_eq!(refused.is_error, Some(true));
+    assert!(attachment.is_none());
+}
+
 /// Only a PNG an action may name is registered.
 #[test]
 fn an_image_is_registered_only_when_actions_may_name_it() {
@@ -604,7 +887,7 @@ fn a_file_replaces_the_inline_image() {
         });
         let args = json!({"include_accessibility_tree": false, "screenshot_out_file": file});
         let response = clean.answer(args);
-        let written = CapturedImage::Png(std::fs::read(&path).unwrap());
+        let written = RgbaFrame::from_png(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(written.dimensions().unwrap(), (4, 2));
         let data = &response["structuredContent"];
         assert_eq!(data["screenshot_file_path"], file);
@@ -997,5 +1280,591 @@ fn a_window_read_refuses_options_that_do_not_go_together() {
         args["include_accessibility_tree"] = json!(true);
         args["capture_timeout_ms"] = json!(500);
         assert!(WindowRead::parse(&args, &OsCapabilities::of(platform), limits).is_err());
+    }
+}
+
+#[test]
+fn shoot_preserves_recorded_attempts_on_timeout_and_retake_timeout() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    let make_read = || {
+        let mut read = WindowRead::parse(
+            &json!({"pid": 4, "window_id": 9, "session": SESSION}),
+            &OsCapabilities::MACOS,
+            Fake::<MACOS>::WALK_LIMITS,
+        )
+        .unwrap();
+        read.capture_timeout = Duration::from_millis(20);
+        read
+    };
+
+    // Initial capture records an attempt and then hangs past `capture_timeout + SHOT_GRACE`.
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let rx = Mutex::new(release_rx);
+    let os = Fake::<MACOS>::on(Desktop {
+        capture_recording: Some(Arc::new(move |recorder| {
+            recorder.record(ShotAttempt {
+                backend: "shared_display",
+                ms: 4,
+                outcome: AttemptOutcome::Skipped,
+                retake: false,
+                detail: Some("occluded: dock_visible_frame_unavailable".to_owned()),
+            });
+            let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            failed().into()
+        })),
+        ..Desktop::default()
+    });
+    let seen = Seen {
+        target: WINDOW,
+        os,
+        window: Arc::new(WINDOW),
+    };
+    let read = make_read();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (shot, _) = runtime.block_on(shoot(&seen, &read)).expect("captured");
+    let _ = release_tx.send(());
+    let err = shot.shot.err().expect("must time out");
+    assert_eq!(err.fault().and_then(|f| f.reason), Some(wire::TIMED_OUT));
+    assert_eq!(shot.attempts.len(), 1);
+    assert_eq!(shot.attempts[0].backend, "shared_display");
+    assert_eq!(shot.attempts[0].outcome, AttemptOutcome::Skipped);
+    assert!(!shot.attempts[0].retake);
+    assert_eq!(
+        shot.attempts[0].detail.as_deref(),
+        Some("occluded: dock_visible_frame_unavailable")
+    );
+
+    // First capture triggers a retake via FRAME_MISMATCH; retake records an attempt and hangs.
+    let (release_tx2, release_rx2) = mpsc::channel::<()>();
+    let rx2 = Mutex::new(release_rx2);
+    let calls = AtomicUsize::new(0);
+    let os2 = Fake::<MACOS>::on(Desktop {
+        capture_recording: Some(Arc::new(move |recorder| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let first = ShotAttempt {
+                    backend: "shared_display",
+                    ms: 2,
+                    outcome: AttemptOutcome::Ok,
+                    retake: false,
+                    detail: None,
+                };
+                recorder.record(first.clone());
+                return ShotRead {
+                    shot: Ok(WindowShot {
+                        extent: Extent::At(Frame::Points([0., 0., 5., 4.])),
+                        ..image()
+                    }),
+                    attempts: vec![first],
+                };
+            }
+            recorder.record(ShotAttempt {
+                backend: "screencapturekit",
+                ms: 15,
+                outcome: AttemptOutcome::Error,
+                retake: false,
+                detail: Some("busy".to_owned()),
+            });
+            let _ = rx2.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            failed().into()
+        })),
+        ..Desktop::default()
+    });
+    let seen2 = Seen {
+        target: WINDOW,
+        os: os2,
+        window: Arc::new(WINDOW),
+    };
+    let read2 = make_read();
+    let (shot2, _) = runtime.block_on(shoot(&seen2, &read2)).expect("captured");
+    let _ = release_tx2.send(());
+    runtime.shutdown_background();
+    let err2 = shot2.shot.err().expect("retake must time out");
+    assert_eq!(err2.fault().and_then(|f| f.reason), Some(wire::TIMED_OUT));
+    assert_eq!(shot2.attempts.len(), 2);
+    assert_eq!(shot2.attempts[0].backend, "shared_display");
+    assert!(!shot2.attempts[0].retake);
+    assert_eq!(shot2.attempts[1].backend, "screencapturekit");
+    assert!(shot2.attempts[1].retake);
+    assert_eq!(shot2.attempts[1].outcome, AttemptOutcome::Error);
+}
+
+/// Output pixels of a scaled window are delivered at the window's size, or
+/// at the caller's cap when that is smaller, and clicks follow either one.
+#[test]
+fn output_pixels_are_delivered_at_the_size_of_the_window() {
+    fn scaled() -> Shot {
+        let mut shot = image();
+        shot.pixels.native = (2, 1);
+        Ok(shot)
+    }
+    for (cap, size, scale) in [(None, (2, 1), 1.0), (Some(1), (1, 1), 2.0)] {
+        let os = Fake::<LINUX>::shooting(scaled);
+        let mut args = json!({});
+        if let Some(cap) = cap {
+            args["max_image_dimension"] = json!(cap);
+        }
+        let data = os.answer(args)["structuredContent"].clone();
+        assert_eq!(data["screenshot_width"], size.0);
+        assert_eq!(data["screenshot_height"], size.1);
+        assert_eq!(os.frame().unwrap(), scale);
+    }
+}
+
+#[test]
+fn shoot_records_in_flight_backend_or_fallback_on_outer_timeout_and_panic() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    let make_read = || {
+        let mut read = WindowRead::parse(
+            &json!({"pid": 4, "window_id": 9, "session": SESSION}),
+            &OsCapabilities::MACOS,
+            Fake::<MACOS>::WALK_LIMITS,
+        )
+        .unwrap();
+        read.capture_timeout = Duration::from_millis(20);
+        read
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+
+    // Case 1: first backend (`shared_display`) starts and hangs past the outer
+    // timeout before recording any completed attempt.
+    let (tx1, rx1) = mpsc::channel::<()>();
+    let rx1 = Mutex::new(rx1);
+    let seen1 = Seen {
+        target: WINDOW,
+        os: Fake::<MACOS>::on(Desktop {
+            capture_recording: Some(Arc::new(move |recorder| {
+                let _stage = recorder.begin("shared_display");
+                let _ = rx1.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                failed().into()
+            })),
+            ..Desktop::default()
+        }),
+        window: Arc::new(WINDOW),
+    };
+    let (shot1, _) = runtime
+        .block_on(shoot(&seen1, &make_read()))
+        .expect("captured");
+    let _ = tx1.send(());
+    assert_eq!(shot1.attempts.len(), 1);
+    assert_eq!(shot1.attempts[0].backend, "shared_display");
+    assert_eq!(shot1.attempts[0].outcome, AttemptOutcome::Timeout);
+    assert!(!shot1.attempts[0].retake);
+    assert!(shot1.attempts[0]
+        .detail
+        .as_deref()
+        .is_some_and(|d| d.contains("in flight")));
+
+    // Case 2: first backend finishes cleanly, second backend is still in flight
+    // when the outer timeout fires (no duplicate of the first attempt).
+    let (tx2, rx2) = mpsc::channel::<()>();
+    let rx2 = Mutex::new(rx2);
+    let seen2 = Seen {
+        target: WINDOW,
+        os: Fake::<MACOS>::on(Desktop {
+            capture_recording: Some(Arc::new(move |recorder| {
+                let first = recorder.begin("shared_display");
+                recorder.record(ShotAttempt {
+                    backend: "shared_display",
+                    ms: 3,
+                    outcome: AttemptOutcome::Skipped,
+                    retake: false,
+                    detail: Some("occluded: layer 0".to_owned()),
+                });
+                drop(first);
+                let _second = recorder.begin("screencapturekit");
+                let _ = rx2.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                failed().into()
+            })),
+            ..Desktop::default()
+        }),
+        window: Arc::new(WINDOW),
+    };
+    let (shot2, _) = runtime
+        .block_on(shoot(&seen2, &make_read()))
+        .expect("captured");
+    let _ = tx2.send(());
+    assert_eq!(shot2.attempts.len(), 2);
+    assert_eq!(shot2.attempts[0].backend, "shared_display");
+    assert_eq!(shot2.attempts[0].outcome, AttemptOutcome::Skipped);
+    assert_eq!(shot2.attempts[1].backend, "screencapturekit");
+    assert_eq!(shot2.attempts[1].outcome, AttemptOutcome::Timeout);
+    assert!(!shot2.attempts[1].retake);
+
+    // Case 3: default adapter hangs before emitting any `begin` or `record`
+    // call — outer timeout still emits a non-empty fallback attempt.
+    let (tx3, rx3) = mpsc::channel::<()>();
+    let rx3 = Mutex::new(rx3);
+    let seen3 = Seen {
+        target: WINDOW,
+        os: Fake::<MACOS>::on(Desktop {
+            capture_recording: Some(Arc::new(move |_| {
+                let _ = rx3.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                failed().into()
+            })),
+            ..Desktop::default()
+        }),
+        window: Arc::new(WINDOW),
+    };
+    let (shot3, _) = runtime
+        .block_on(shoot(&seen3, &make_read()))
+        .expect("captured");
+    let _ = tx3.send(());
+    assert_eq!(shot3.attempts.len(), 1);
+    assert_eq!(shot3.attempts[0].backend, "capture");
+    assert_eq!(shot3.attempts[0].outcome, AttemptOutcome::Timeout);
+    assert!(!shot3.attempts[0].retake);
+
+    // Case 4: retake hangs inside an in-flight backend after FRAME_MISMATCH.
+    let (tx4, rx4) = mpsc::channel::<()>();
+    let rx4 = Mutex::new(rx4);
+    let calls = AtomicUsize::new(0);
+    let seen4 = Seen {
+        target: WINDOW,
+        os: Fake::<MACOS>::on(Desktop {
+            capture_recording: Some(Arc::new(move |recorder| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let first = ShotAttempt {
+                        backend: "shared_display",
+                        ms: 2,
+                        outcome: AttemptOutcome::Ok,
+                        retake: false,
+                        detail: None,
+                    };
+                    recorder.record(first.clone());
+                    return ShotRead {
+                        shot: Ok(WindowShot {
+                            extent: Extent::At(Frame::Points([0., 0., 5., 4.])),
+                            ..image()
+                        }),
+                        attempts: vec![first],
+                    };
+                }
+                let _retake_stage = recorder.begin("screencapturekit");
+                let _ = rx4.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                failed().into()
+            })),
+            ..Desktop::default()
+        }),
+        window: Arc::new(WINDOW),
+    };
+    let (shot4, _) = runtime
+        .block_on(shoot(&seen4, &make_read()))
+        .expect("captured");
+    let _ = tx4.send(());
+    assert_eq!(shot4.attempts.len(), 2);
+    assert_eq!(shot4.attempts[0].backend, "shared_display");
+    assert!(!shot4.attempts[0].retake);
+    assert_eq!(shot4.attempts[1].backend, "screencapturekit");
+    assert!(shot4.attempts[1].retake);
+    assert_eq!(shot4.attempts[1].outcome, AttemptOutcome::Timeout);
+
+    // Case 5: unstarted recorder (worker never acquired a slot) reports
+    // `capture_queue`, and panic while in flight preserves the panicking stage.
+    let unstarted = ShotRecorder::new();
+    let queued =
+        unstarted.snapshot_on_timeout(Duration::from_millis(5_250), Duration::from_secs(5));
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].backend, "capture_queue");
+    assert_eq!(queued[0].outcome, AttemptOutcome::Timeout);
+    assert!(queued[0]
+        .detail
+        .as_deref()
+        .is_some_and(|d| d.contains("did not start")));
+
+    let seen_panic = Seen {
+        target: WINDOW,
+        os: Fake::<MACOS>::on(Desktop {
+            capture_recording: Some(Arc::new(move |recorder| {
+                let _stage = recorder.begin("shared_display");
+                panic!("boom in capture stage");
+            })),
+            ..Desktop::default()
+        }),
+        window: Arc::new(WINDOW),
+    };
+    let (shot_panic, _) = runtime
+        .block_on(shoot(&seen_panic, &make_read()))
+        .expect("captured");
+    assert!(shot_panic.shot.is_err());
+    assert_eq!(shot_panic.attempts.len(), 1);
+    assert_eq!(shot_panic.attempts[0].backend, "shared_display");
+    assert_eq!(shot_panic.attempts[0].outcome, AttemptOutcome::Error);
+
+    // Case 6: retake pass entered without calling `begin` or `record` emits a
+    // `retake: true` fallback entry alongside the first pass's attempt.
+    let retake_only = ShotRecorder::new();
+    retake_only.enter_pass(false);
+    retake_only.record(ShotAttempt {
+        backend: "shared_display",
+        ms: 2,
+        outcome: AttemptOutcome::Ok,
+        retake: false,
+        detail: None,
+    });
+    retake_only.enter_pass(true);
+    let snap =
+        retake_only.snapshot_on_timeout(Duration::from_millis(5_250), Duration::from_secs(5));
+    assert_eq!(snap.len(), 2);
+    assert!(!snap[0].retake);
+    assert_eq!(snap[1].backend, "capture");
+    assert_eq!(snap[1].outcome, AttemptOutcome::Timeout);
+    assert!(snap[1].retake);
+
+    runtime.shutdown_background();
+}
+
+#[test]
+fn shoot_records_retake_error_marker_when_retake_panics_before_begin_or_record() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut read = WindowRead::parse(
+        &json!({"pid": 4, "window_id": 9, "session": SESSION}),
+        &OsCapabilities::MACOS,
+        Fake::<MACOS>::WALK_LIMITS,
+    )
+    .unwrap();
+    read.capture_timeout = Duration::from_secs(1);
+
+    let calls = AtomicUsize::new(0);
+    let seen = Seen {
+        target: WINDOW,
+        os: Fake::<MACOS>::on(Desktop {
+            capture_recording: Some(Arc::new(move |recorder| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let first = ShotAttempt {
+                        backend: "shared_display",
+                        ms: 2,
+                        outcome: AttemptOutcome::Ok,
+                        retake: false,
+                        detail: None,
+                    };
+                    recorder.record(first.clone());
+                    return ShotRead {
+                        shot: Ok(WindowShot {
+                            extent: Extent::At(Frame::Points([0., 0., 5., 4.])),
+                            ..image()
+                        }),
+                        attempts: vec![first],
+                    };
+                }
+                panic!("boom before retake begin or record");
+            })),
+            ..Desktop::default()
+        }),
+        window: Arc::new(WINDOW),
+    };
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (shot, _) = runtime.block_on(shoot(&seen, &read)).expect("captured");
+    runtime.shutdown_background();
+
+    assert!(shot.shot.is_err());
+    assert_eq!(shot.attempts.len(), 2);
+    assert_eq!(shot.attempts[0].backend, "shared_display");
+    assert_eq!(shot.attempts[0].outcome, AttemptOutcome::Ok);
+    assert!(!shot.attempts[0].retake);
+    assert_eq!(shot.attempts[1].backend, "capture");
+    assert_eq!(shot.attempts[1].outcome, AttemptOutcome::Error);
+    assert!(shot.attempts[1].retake);
+    assert!(shot.attempts[1].detail.is_some());
+}
+
+mod exclusion {
+    use super::*;
+    use crate::{
+        command::Pixels,
+        wire::{Bound, ToolDef},
+        Driver, Restrictions, Session,
+    };
+
+    type Fixture = Fake<LINUX>;
+
+    fn session(os: &Fixture, restrictions: Restrictions) -> Arc<Session<Fixture>> {
+        let mut driver = Driver::new(os.clone(), restrictions);
+        for op in [
+            Operation::Desktop,
+            Operation::Window,
+            Operation::Click,
+            Operation::TypeText,
+        ] {
+            driver.services.operations.insert(op.name().into(), op);
+            driver.services.describe(op.definition(Platform::Linux));
+        }
+        for name in ["active_context", "screen_lock"] {
+            let contract = cua_driver_contract::tool_contract(name).unwrap();
+            driver.services.describe(ToolDef::from_contract(&contract));
+        }
+        Arc::new(driver).session(Default::default())
+    }
+
+    async fn call(session: &Session<Fixture>, tool: &str, args: Value) -> ToolResult {
+        session.invoke(tool, args, Pixels::Screenshot, false).await
+    }
+
+    async fn refused(session: &Session<Fixture>, tool: &str, args: Value, reason: &str) {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("forbidden.png");
+        let mut args = args;
+        if matches!(tool, "get_desktop_state" | "get_window_state") {
+            args["screenshot_out_file"] = json!(file);
+        }
+        let result = call(session, tool, args).await;
+        assert_eq!(result.is_error, Some(true), "{tool} {result:?}");
+        let fields = result.structured_content.unwrap();
+        assert_eq!(fields["effect"], "refused", "{tool} {fields}");
+        assert!(
+            fields["code"] == reason || fields["reason"] == reason,
+            "{tool} {fields}"
+        );
+        assert!(fields.get("capture_id").is_none());
+        assert!(!file.exists());
+    }
+
+    fn inputs() -> [(&'static str, Value); 3] {
+        [
+            ("get_window_state", json!({"pid":4, "window_id":9})),
+            (
+                "click",
+                json!({"target":{"kind":"window","pid":4,"window_id":9},"x":1,"y":1}),
+            ),
+            (
+                "type_text",
+                json!({"pid":4,"window_id":9,"text":"not delivered"}),
+            ),
+        ]
+    }
+
+    fn untouched(os: &Fixture) {
+        assert_eq!(*os.0.taken.lock().unwrap(), 0);
+        assert!(os.0.walks.lock().unwrap().is_empty());
+        assert!(crate::engine::act::tests::steps(os).is_empty());
+    }
+
+    #[tokio::test]
+    async fn protected_context_redacts_both_projections_and_never_walks_or_sends() {
+        for rule in [
+            "password_managers: true",
+            "exclude_pids: [4]",
+            "exclude_bundle_ids: [org.keepassxc]",
+        ] {
+            let os = Fixture::default();
+            let restrictions = Restrictions::parse(&format!("excluded_apps: {{{rule}}}")).unwrap();
+            let session = session(&os, restrictions);
+            let context = call(&session, "active_context", json!({})).await;
+            let data = context.structured_content.as_ref().unwrap();
+            assert_eq!(data["excluded"], true, "{context:?}");
+            assert_eq!(data["frontmost_window_id"], 9);
+            assert!(data["window_title"].is_null() && data["url_or_document"].is_null());
+            assert!(!serde_json::to_string(&context).unwrap().contains("vault"));
+            let native = session.run(crate::ActiveContextInput {}).await.unwrap();
+            assert_eq!(data, &json!(native));
+            for (name, args) in inputs() {
+                refused(&session, name, args, "app_excluded").await;
+            }
+            refused(
+                &session,
+                "click",
+                json!({"scope":"desktop","x":2,"y":3}),
+                "app_excluded",
+            )
+            .await;
+            untouched(&os);
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_or_damaged_file_refuses_both_capture_and_input() {
+        let os = Fixture::default();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("policy.yaml");
+        std::fs::write(&file, "excluded_apps: {exclude_pids: [91]}").unwrap();
+        let session = session(&os, Restrictions::from_policy_file(&file).unwrap());
+        let context = call(&session, "active_context", json!({}))
+            .await
+            .structured_content
+            .unwrap();
+        assert_eq!(context["window_title"], "private vault");
+        for contents in [
+            Some("excluded_apps: ["),
+            Some("default_decision: allow"),
+            None,
+        ] {
+            if let Some(bytes) = contents {
+                std::fs::write(&file, bytes).unwrap();
+            } else {
+                std::fs::remove_file(&file).unwrap();
+            }
+            refused(
+                &session,
+                "get_desktop_state",
+                json!({}),
+                "exclusion_policy_unavailable",
+            )
+            .await;
+            for (name, args) in inputs() {
+                refused(&session, name, args, "exclusion_policy_unavailable").await;
+            }
+        }
+        untouched(&os);
+    }
+
+    #[tokio::test]
+    async fn lock_transitions_are_observable_while_pixels_and_input_are_withheld() {
+        let os = Fixture::default();
+        let session = session(&os, Restrictions::default());
+        let status = call(&session, "screen_lock", json!({}))
+            .await
+            .structured_content
+            .unwrap();
+        assert_eq!(status["state"], "unlocked");
+        let watch = call(
+            &session,
+            "screen_lock",
+            json!({"after":"unlocked","timeout_ms":1000}),
+        );
+        let lock = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            os.0.session_locked
+                .store(true, std::sync::atomic::Ordering::Release);
+        };
+        let (result, _) = tokio::join!(watch, lock);
+        let status = result.structured_content.unwrap();
+        assert_eq!(status["state"], "locked");
+        assert_eq!(status["screen_locked"], true);
+        let native = session
+            .run(crate::ScreenLockInput::default())
+            .await
+            .unwrap();
+        assert_eq!(status, json!(native));
+        let context = call(&session, "active_context", json!({}))
+            .await
+            .structured_content
+            .unwrap();
+        assert_eq!(context["screen_locked"], true);
+        assert!(context["window_title"].is_null() && context["url_or_document"].is_null());
+        refused(&session, "get_desktop_state", json!({}), "screen_locked").await;
+        for (name, args) in inputs() {
+            refused(&session, name, args, "screen_locked").await;
+        }
+        untouched(&os);
+        os.0.session_locked
+            .store(false, std::sync::atomic::Ordering::Release);
+        let status = call(
+            &session,
+            "screen_lock",
+            json!({"after":"locked","timeout_ms":0}),
+        )
+        .await
+        .structured_content
+        .unwrap();
+        assert_eq!(status["state"], "unlocked");
     }
 }

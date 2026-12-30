@@ -20,7 +20,8 @@ use tokio::time::Instant;
 use crate::{
     command::DeliveryMode,
     desktop_state::Dispatch,
-    driver::{Backend, Session},
+    driver::Session,
+    os::Os,
     protocol::{Content, ToolResult},
     wire::ToolDef,
 };
@@ -84,7 +85,7 @@ pub(crate) fn def() -> ToolDef {
             Take each `element_token` from the read before the batch. For a control that an earlier \
             step reveals, end the batch there, read the window and send another batch. A step that \
             names no window runs in the batch's `pid` and `window_id`, or in the window an earlier \
-            step named.\n\
+            step named. With `scope:\"desktop\"` it acts on the desktop instead.\n\
             For example, \
             {\"pid\":42,\"window_id\":7,\"steps\":[{\"tool\":\"set_value\",\"args\":{\"element_token\":\"s0000002a:3\",\"value\":\"Lima\"}},{\"tool\":\"press_key\",\"args\":{\"key\":\"enter\"}}],\"observe\":{}}"
             .into(),
@@ -143,7 +144,7 @@ pub(crate) fn def() -> ToolDef {
     }
 }
 
-pub(crate) fn parse(registry: &Session<impl Backend>, args: &Value) -> Result<Plan, ToolResult> {
+pub(crate) fn parse(registry: &Session<impl Os>, args: &Value) -> Result<Plan, ToolResult> {
     Plan::parse(registry, args).map_err(|(step, detail)| {
         let location = step.map_or(String::new(), |index| {
             format!("step {} of the batch: ", index + 1)
@@ -202,7 +203,7 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    fn parse(registry: &Session<impl Backend>, args: &Value) -> Result<Self, PlanError> {
+    fn parse(registry: &Session<impl Os>, args: &Value) -> Result<Self, PlanError> {
         let raw_steps = args["steps"]
             .as_array()
             .filter(|steps| (1..=MAX_STEPS).contains(&steps.len()))
@@ -286,7 +287,7 @@ impl Plan {
         })
     }
 
-    pub(crate) async fn run(self, registry: &Session<impl Backend>) -> Batch {
+    pub(crate) async fn run(self, registry: &Session<impl Os>) -> Batch {
         let total = self.steps.len();
         let started = Instant::now();
         let mut reports = Vec::with_capacity(total);
@@ -432,7 +433,7 @@ impl Batch {
 
 /// A step and an optional foreground retry are separately admitted.
 async fn run_step(
-    registry: &Session<impl Backend>,
+    registry: &Session<impl Os>,
     index: usize,
     step: &Step,
     foreground_fallback: bool,
@@ -497,7 +498,7 @@ async fn run_step(
 
 /// Read the window the batch ended in: the report, its line and the content.
 async fn observe(
-    registry: &Session<impl Backend>,
+    registry: &Session<impl Os>,
     mut args: Map<String, Value>,
     window: Option<Window>,
 ) -> ToolResult {
@@ -600,7 +601,7 @@ fn split_step(raw: &Value) -> Result<(&str, Value), String> {
 
 /// Turn one step into the complete arguments of a direct call and check them.
 fn parse_step(
-    registry: &Session<impl Backend>,
+    registry: &Session<impl Os>,
     raw: &Value,
     session: Option<&str>,
     delivery: &Value,
@@ -632,7 +633,7 @@ fn parse_step(
 /// inherits, else the one its live token was read from. The last two are
 /// written into the arguments.
 fn bind_window(
-    registry: &Session<impl Backend>,
+    registry: &Session<impl Os>,
     args: &mut Value,
     inherited: &mut Option<Window>,
 ) -> Option<Window> {
@@ -645,6 +646,13 @@ fn bind_window(
         let own = Window::named_by(&args["target"]).filter(|_| args["target"]["kind"] == "window");
         *inherited = inherited.or(own);
         return own;
+    }
+    // With window ids, desktop coordinates target that window instead of the screen.
+    if args["scope"] == "desktop"
+        && args.get("window_id").is_none()
+        && args.get("element_token").is_none()
+    {
+        return None;
     }
     // A token the runtime no longer holds names nothing (fail closed).
     let token = || {
@@ -666,7 +674,7 @@ fn bind_window(
 }
 
 fn parse_observe(
-    registry: &Session<impl Backend>,
+    registry: &Session<impl Os>,
     fields: Map<String, Value>,
     has_window: bool,
     session: Option<&str>,
@@ -704,7 +712,7 @@ fn parse_observe(
 /// Accept the argument spellings a direct call accepts, reject runtime-private
 /// fields and pin the call to the batch's session.
 fn prepare_args(
-    registry: &Session<impl Backend>,
+    registry: &Session<impl Os>,
     tool: &str,
     args: &mut Value,
     session: Option<&str>,
@@ -731,13 +739,13 @@ fn prepare_args(
     Ok(())
 }
 
-fn accepts(registry: &Session<impl Backend>, tool: &str, field: &str) -> bool {
+fn accepts(registry: &Session<impl Os>, tool: &str, field: &str) -> bool {
     registry
         .get_def(tool)
         .is_some_and(|def| def.input_schema["properties"].get(field).is_some())
 }
 
-fn validate(registry: &Session<impl Backend>, tool: &str, args: &Value) -> Result<(), String> {
+fn validate(registry: &Session<impl Os>, tool: &str, args: &Value) -> Result<(), String> {
     let def = registry
         .get_def(tool)
         .ok_or_else(|| format!("tool `{tool}` is not available on this platform"))?;

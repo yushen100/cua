@@ -6,7 +6,7 @@
 
 use crate::{
     action_record::{ActionEffect, ActualDelivery, EvidenceKind, RequestedDelivery},
-    os_backend::{DeliveryOutcome, Did, ElementName, Place},
+    os::{DeliveryOutcome, Did, ElementName, Place},
     protocol::{Content, ToolResult},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -52,6 +52,8 @@ fn verb(did: &Did, action: Option<&str>) -> String {
             };
             format!("{press}{}", held(modifiers))
         }
+        Did::Button(crate::os::Hold::Down, name) => format!("held the {name} button down"),
+        Did::Button(crate::os::Hold::Up, name) => format!("released the {name} button"),
         Did::Hover => "moved the pointer".into(),
         Did::Drag {
             to: (x, y),
@@ -149,9 +151,11 @@ pub(crate) fn delivered(
         text.push_str(&format!(" If it had no effect: {way}."));
     }
     let mut result = ToolResult::text(text);
-    result
-        .content
-        .extend(image.map(|png| Content::image_png(STANDARD.encode(png))));
+    result.content.extend(
+        image
+            .and_then(|frame| frame.into_png().ok())
+            .map(|png| Content::image_png(STANDARD.encode(png))),
+    );
     result.with_action_record(record)
 }
 
@@ -160,7 +164,7 @@ mod tests {
     use super::*;
     use crate::{
         action_record::{ActionTransport, EscalationKind},
-        os_backend::{notes, Changes},
+        os::{notes, Changes},
     };
 
     fn said(did: Did, aimed: Place, outcome: DeliveryOutcome) -> String {

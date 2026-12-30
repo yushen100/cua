@@ -459,21 +459,20 @@ impl KeyFocus {
         (true, None)
     }
 
-    /// The shell reported that `pid` was activated. Runs on the observer's
-    /// thread, so it may block.
-    pub fn activated(self, pid: i32) {
+    pub fn activated(self, pid: i32) -> Option<impl Fn() + Send + Sync + 'static> {
         self.desktop().publish(Event::Focus(Window {
             pid: pid as u32,
             id: 0,
         }));
         self.state().activation_changed(
             pid,
-            || self.native.user_switched(),
-            |prior| {
+            move || self.native.user_switched(),
+            move || self.native.frontmost(),
+            move |prior| {
                 self.with_keys(|keys| keys.undone.activations += 1);
                 self.native.activate(prior, false);
             },
-        );
+        )
     }
 
     /// Undo activations by `target`, or by any app but `prior` and `allowed`,
@@ -668,6 +667,13 @@ pub(super) mod tests {
     }
 
     impl Fake {
+        fn activate_app(&self, guard: KeyFocus, pid: i32) {
+            self.desk().front = Some(pid);
+            if let Some(restore) = guard.activated(pid) {
+                restore();
+            }
+        }
+
         pub(in crate::focus) fn desk(&self) -> MutexGuard<'_, Desk> {
             self.desk.lock().unwrap_or_else(PoisonError::into_inner)
         }
@@ -713,6 +719,14 @@ pub(super) mod tests {
             native: fake,
             own: Some((Box::leak(Box::default()), fake.focus)),
         };
+        (fake, guard)
+    }
+
+    // A panel holds key focus, so the action suppresses activations without
+    // also starting the order watcher that can independently return the key.
+    fn activation_desk() -> (&'static Fake, KeyFocus) {
+        let (fake, guard) = desk();
+        fake.desk().key = Some(OTHER);
         (fake, guard)
     }
 
@@ -785,8 +799,8 @@ pub(super) mod tests {
             Some(id)
         }
         fn release(&self, theft: i32) -> bool {
-            self.call(format!("release {theft}"));
             let mut desk = self.desk();
+            desk.calls.push(format!("release {theft}"));
             let live = desk.thefts.contains(&theft);
             desk.thefts.retain(|id| *id != theft);
             live
@@ -1023,7 +1037,7 @@ pub(super) mod tests {
         );
         assert!(lease._key_focus.is_none());
         // Suppression lease still restores USER when TARGET activates.
-        guard.activated(TARGET);
+        fake.activate_app(guard, TARGET);
         assert_eq!(fake.called(&format!("activate {USER} false")), 1);
         drop(lease);
     }
@@ -1081,47 +1095,82 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn an_activation_is_undone_only_for_its_app() {
+    fn activation_restore_waits_for_dispatch_and_rechecks_ownership() {
         let (fake, guard) = desk();
+        let suppress = || {
+            guard.state().suppress(
+                Some(TARGET),
+                None,
+                USER,
+                UndoWatch::arm_on(|| guard.desktop()),
+            )
+        };
+        let lease = suppress();
+        fake.desk().front = Some(TARGET);
+        let restore = guard.activated(TARGET).unwrap();
+        assert_eq!(fake.desk().frontmost_calls, 0);
+        assert_eq!(guard.undone().activations, 0);
+        drop(lease);
+        let _replacement = suppress();
+        restore();
+        let restore = guard.activated(TARGET).unwrap();
+        fake.desk().front = Some(OTHER);
+        restore();
+        fake.desk().front = Some(TARGET);
+        let restore = guard.activated(TARGET).unwrap();
+        fake.desk().user_switched = true;
+        restore();
+        assert_eq!(fake.called(&format!("activate {USER} false")), 0);
+        assert_eq!(guard.undone().activations, 0);
+    }
+
+    #[test]
+    fn an_activation_is_undone_only_for_its_app() {
+        let (fake, guard) = activation_desk();
         let lease = guard.guard(TARGET, Some(USER), "test.activated", None);
         let before = guard.undone();
-        guard.activated(TARGET);
+        fake.activate_app(guard, TARGET);
         assert_eq!(fake.called(&format!("activate {USER} false")), 1);
         assert_eq!(guard.undone().activations, before.activations + 1);
-        guard.activated(OTHER);
+        fake.activate_app(guard, OTHER);
         assert_eq!(fake.called(&format!("activate {USER} false")), 1);
         drop(lease);
-        guard.activated(TARGET);
+        fake.activate_app(guard, TARGET);
         assert_eq!(fake.called(&format!("activate {USER} false")), 1, "over");
     }
 
     #[tokio::test]
     async fn an_action_is_protected_until_shortly_after_it_ends() {
-        let (fake, guard) = desk();
-        let undone = || fake.called(&format!("activate {USER} false"));
+        let (fake, guard) = activation_desk();
         let held = guard
             .hold(Some(TARGET), Some(USER), "test.held", None)
             .await;
-        guard.activated(TARGET);
+        fake.activate_app(guard, TARGET);
+        assert_eq!(fake.called(&format!("activate {USER} false")), 1);
+        // Check the scheduled tail without racing its 50 ms expiry.
+        let finishing = Instant::now();
         held.finish_async().await;
-        assert_eq!(undone(), 1);
-        guard.activated(TARGET);
-        assert_eq!(undone(), 2, "a late answer to the action");
+        let until = guard
+            .state()
+            .suppression_until(TARGET)
+            .expect("late activation");
+        assert!((finishing + ACTIVATION_TAIL..=Instant::now() + ACTIVATION_TAIL).contains(&until));
+
         // Neither the user's own app nor a foreground host is guarded.
+        let (fake, guard) = desk();
         let own = guard.hold(Some(USER), Some(USER), "test.own", None).await;
-        guard.activated(USER);
+        fake.activate_app(guard, USER);
         own.finish_async().await;
-        tokio::time::sleep(ACTIVATION_TAIL * 2).await;
         DesktopMode::Foreground
             .scope(async {
                 let direct = guard
                     .hold(Some(TARGET), Some(USER), "test.direct", None)
                     .await;
-                guard.activated(TARGET);
+                fake.activate_app(guard, TARGET);
                 direct.finish_async().await;
             })
             .await;
-        assert_eq!(undone(), 2);
+        assert_eq!(fake.called(&format!("activate {USER} false")), 0);
     }
 
     #[tokio::test]

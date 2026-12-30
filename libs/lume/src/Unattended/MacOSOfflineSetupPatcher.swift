@@ -64,36 +64,36 @@ final class MacOSOfflineSetupPatcher {
         return preferences
     }
 
+    private let makeSession: (_ diskPath: String) -> DiskImageSession
+
+    init(makeSession: @escaping (_ diskPath: String) -> DiskImageSession = { DiskImageSession(diskPath: $0) }) {
+        self.makeSession = makeSession
+    }
+
     func patch(vm: VM) throws {
         let diskPath = vm.vmDirContext.diskPath.path
-        try ensureStopped(vm: vm)
 
         Logger.info("Starting offline macOS unattended setup", metadata: [
             "name": vm.name,
             "diskPath": diskPath
         ])
 
-        let mount = try attachDataVolume(diskPath: diskPath)
-        defer {
-            cleanup(mount: mount)
+        // Held until the disk is detached, so the VM cannot start, or its disk
+        // change, while the disk is mounted here.
+        try vm.vmDirContext.dir.withExclusiveUse(running: VMError.alreadyRunning(vm.name)) {
+            try patchDisk(at: diskPath)
         }
 
-        try patchMountedDataVolume(at: mount.mountPoint, systemMountPoint: mount.systemMountPoint)
-
-        Logger.info("Offline macOS unattended setup completed", metadata: [
-            "name": vm.name,
-            "mountPoint": mount.mountPoint.path
-        ])
+        Logger.info("Offline macOS unattended setup completed", metadata: ["name": vm.name])
     }
 
-    private func ensureStopped(vm: VM) throws {
-        let handle = try FileHandle(forReadingFrom: vm.vmDirContext.dir.configPath.url)
-        defer { try? handle.close() }
-
-        guard flock(handle.fileDescriptor, LOCK_EX | LOCK_NB) == 0 else {
-            throw VMError.alreadyRunning(vm.name)
+    /// Returns only once the host has detached the disk, so the VM can boot from it.
+    func patchDisk(at diskPath: String) throws {
+        let mount = try attachDataVolume(diskPath: diskPath)
+        try mount.session.detachAfter {
+            defer { unmount(mount) }
+            try patchMountedDataVolume(at: mount.mountPoint, systemMountPoint: mount.systemMountPoint)
         }
-        flock(handle.fileDescriptor, LOCK_UN)
     }
 
     // MARK: - Disk Attach/Mount
@@ -105,7 +105,7 @@ final class MacOSOfflineSetupPatcher {
     }
 
     private func attachDataVolume(diskPath: String) throws -> MountedDataVolume {
-        let session = DiskImageSession(diskPath: diskPath)
+        let session = makeSession(diskPath)
         let wholeDisk = try session.attach(readWrite: true)
 
         do {
@@ -122,9 +122,10 @@ final class MacOSOfflineSetupPatcher {
                 systemMountPoint: systemMountPoint
             )
         } catch {
-            session.unmountDiskIfMounted()
-            session.detach()
-            throw error
+            return try session.detachAfter {
+                session.unmountDiskIfMounted()
+                throw error
+            }
         }
     }
 
@@ -187,18 +188,17 @@ final class MacOSOfflineSetupPatcher {
         return URL(fileURLWithPath: mountPoint, isDirectory: true)
     }
 
-    private func cleanup(mount: MountedDataVolume) {
+    private func unmount(_ mount: MountedDataVolume) {
         if let systemMountPoint = mount.systemMountPoint, systemMountPoint != mount.mountPoint {
             _ = try? mount.session.run("/usr/sbin/diskutil", ["unmount", systemMountPoint.path])
         }
         _ = try? mount.session.run("/usr/sbin/diskutil", ["unmount", mount.mountPoint.path])
-        mount.session.detach()
     }
 
     // MARK: - Guest Patching
 
     func patchMountedDataVolume(at mountPoint: URL, systemMountPoint: URL? = nil) throws {
-        let user = GuestUser(username: "lume", realName: "lume", password: "lume", uid: "501", gid: "20")
+        var user = GuestUser(username: "lume", realName: "lume", password: "lume", uid: "501", gid: "20")
         let osVersion = readGuestOSVersion(dataMountPoint: mountPoint, systemMountPoint: systemMountPoint)
 
         Logger.info("Resolved guest macOS version for offline setup patch", metadata: [
@@ -210,7 +210,7 @@ final class MacOSOfflineSetupPatcher {
         try ensureDirectoryExecutable("private/var/db/dslocal/nodes/Default", on: volume)
         try ensureDirectoryExecutable("private/var/db/dslocal/nodes/Default/users", on: volume)
 
-        let userUUID = try createOrUpdateUser(user, on: volume)
+        let userUUID = try createOrUpdateUser(&user, on: volume)
         try addUserToGroups(user, uuid: userUUID, on: volume)
         try createHomeAndUserPreferences(user, on: volume)
         try markSetupAssistantComplete(user, on: volume, osVersion: osVersion)
@@ -254,7 +254,7 @@ final class MacOSOfflineSetupPatcher {
         let username: String
         let realName: String
         let password: String
-        let uid: String
+        var uid: String
         let gid: String
 
         var homeDirectory: String { "/Users/\(username)" }
@@ -262,7 +262,9 @@ final class MacOSOfflineSetupPatcher {
         var homePath: String { "Users/\(username)" }
     }
 
-    private func createOrUpdateUser(_ user: GuestUser, on volume: GuestVolume) throws -> String {
+    /// Returns the user's UUID. A user the guest already has keeps its UID, which
+    /// owns the user's files, and `user` gets it.
+    private func createOrUpdateUser(_ user: inout GuestUser, on volume: GuestVolume) throws -> String {
         let usersDir = "private/var/db/dslocal/nodes/Default/users"
         let userPlist = "\(usersDir)/\(user.username).plist"
 
@@ -272,6 +274,11 @@ final class MacOSOfflineSetupPatcher {
         if try volume.exists(userPlist) {
             record = try readPlist(userPlist, on: volume)
             userUUID = (record["generateduid"] as? [String])?.first ?? UUID().uuidString.uppercased()
+            if let uid = (record["uid"] as? [String])?.first {
+                user.uid = uid
+            } else {
+                try ensureUIDAvailable(user.uid, usersDir: usersDir, on: volume)
+            }
         } else {
             try ensureUIDAvailable(user.uid, usersDir: usersDir, on: volume)
             userUUID = UUID().uuidString.uppercased()
@@ -353,7 +360,6 @@ final class MacOSOfflineSetupPatcher {
         ] {
             try volume.createDirectory("\(home)/\(relativePath)", mode: 0o755)
         }
-        try volume.setPermissions(home, 0o755)
 
         let textEncoding = String(format: "0x%X:0x0:0x0\n", Int(user.uid) ?? 501)
         try writeData(Data(textEncoding.utf8), to: "\(home)/.CFUserTextEncoding", on: volume, mode: 0o644)

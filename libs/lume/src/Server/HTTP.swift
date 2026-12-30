@@ -3,6 +3,8 @@ import Network
 
 enum HTTPError: Error {
     case internalError
+    /// The named query parameter has no value, or one that is not valid UTF-8.
+    case invalidQuery(String)
 }
 
 struct HTTPRequest {
@@ -18,6 +20,8 @@ struct HTTPRequest {
         self.headers = headers
         self.body = body
     }
+
+    var pathWithoutQuery: String { String(path.prefix { $0 != "?" }) }
 
     /// The value of header `name`, matched without case. Repeated headers are
     /// joined with ", ", so a second value is never silently dropped.
@@ -81,6 +85,7 @@ struct HTTPResponse {
         case forbidden = 403
         case conflict = 409
         case notFound = 404
+        case payloadTooLarge = 413
         case unsupportedMediaType = 415
         case internalServerError = 500
         
@@ -93,6 +98,7 @@ struct HTTPResponse {
             case .forbidden: return "Forbidden"
             case .conflict: return "Conflict"
             case .notFound: return "Not Found"
+            case .payloadTooLarge: return "Payload Too Large"
             case .unsupportedMediaType: return "Unsupported Media Type"
             case .internalServerError: return "Internal Server Error"
             }

@@ -60,6 +60,7 @@
 pub mod app_icon;
 /// A hash-chained audit log (the share audit).
 pub mod audit;
+mod bounded;
 pub mod build;
 pub mod child_creates;
 pub mod children;
@@ -111,8 +112,10 @@ pub mod snapshots;
 mod space;
 pub mod space_jobs;
 mod spaces;
+mod state_file;
 pub mod thumbnails;
 pub mod tree;
+mod turns;
 
 #[cfg(feature = "spaces-agents")]
 pub mod agents;

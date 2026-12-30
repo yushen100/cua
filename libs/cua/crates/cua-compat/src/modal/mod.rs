@@ -36,6 +36,8 @@ mod blobs;
 mod db;
 mod errors;
 #[cfg(test)]
+mod ownership_tests;
+#[cfg(test)]
 mod props;
 mod router;
 mod snapshots;
@@ -105,6 +107,8 @@ pub struct ModalConfig {
     /// Seconds without a heartbeat after which an ephemeral App (and what it
     /// made) is over.
     pub heartbeat_grace_s: f64,
+    /// The same for ephemeral Volumes, Dicts and Queues.
+    pub object_grace_s: f64,
 }
 
 impl ModalConfig {
@@ -134,14 +138,19 @@ impl Default for ModalConfig {
             dry_run_builds: false,
             skip_runtime_layer: false,
             heartbeat_grace_s: HEARTBEAT_GRACE_S,
+            object_grace_s: OBJECT_GRACE_S,
         }
     }
 }
 
+/// Held while the thing it stands for is being started.
+pub type Turn = Arc<Mutex<()>>;
+
 /// A raw tunnel: the loopback address and the task accepting on it.
 pub type RawTunnel = (String, tokio::task::JoinHandle<()>);
 
-/// A volume file kept for block downloads: key, bytes, when it was read.
+/// A volume file kept for the block downloads of one `VolumeGetFile2`: key,
+/// bytes, when it was read.
 pub type VolCache = (String, Arc<Vec<u8>>, tokio::time::Instant);
 
 /// Runtime state that is not persisted.
@@ -160,6 +169,9 @@ pub struct Live {
     pub builds: Mutex<HashMap<String, image::BuildFuture>>,
     /// Image build logs, by image id.
     pub build_logs: Mutex<HashMap<String, Arc<image::BuildLog>>>,
+    /// Execs being started, by `(task id, exec id)`: a retry waits for the
+    /// first attempt instead of starting the command again.
+    pub exec_starts: Mutex<HashMap<(String, String), Turn>>,
     /// Open raw tunnels by `(sandbox id, port)`: the loopback address.
     pub raw_tunnels: Mutex<HashMap<(String, u16), RawTunnel>>,
     /// Volume mounts being synced with the host, by sandbox id or task id.
@@ -267,8 +279,10 @@ impl Modal {
                 .filter_map(|s| s.cua_name.clone())
                 .collect()
         });
+        let mut starting = false;
         if let Ok(f) = self.fns.lock() {
             for q in f.queues.values() {
+                starting |= q.starting > 0;
                 for c in q.containers.values() {
                     if let Some((_, name)) = &c.space {
                         set.insert(name.clone());
@@ -276,11 +290,15 @@ impl Modal {
                 }
             }
         }
-        if !self.live.builds.lock().await.is_empty() {
+        // A container being started has no record yet; it may first build the
+        // layer with the runtime.
+        if starting || !self.live.builds.lock().await.is_empty() {
             set.extend(
                 owned
                     .iter()
-                    .filter(|n| n.starts_with("modal-build-"))
+                    .filter(|n| {
+                        n.starts_with("modal-build-") || (starting && n.starts_with("modal-fn-"))
+                    })
                     .cloned(),
             );
         }
@@ -559,6 +577,7 @@ pub async fn start(
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(HEARTBEAT_GRACE_S),
+        object_grace_s: OBJECT_GRACE_S,
     };
     let reap_every = std::env::var("CUA_MODAL_REAP_INTERVAL_S")
         .ok()
@@ -735,13 +754,20 @@ impl Modal {
                     Ok(crate::backend::Liveness::Gone)
                 ),
             };
-            if gone {
+            // One that was still being made has nobody left to finish it.
+            let half_made = rec.state == sandbox::SbState::Scheduling;
+            if gone || half_made {
+                let why = if half_made {
+                    "the gateway restarted while the sandbox was being made"
+                } else {
+                    "the gateway restarted and the sandbox's Space was gone"
+                };
                 self.finish(
                     &rec.id,
                     sandbox::ResultRec {
                         status: sandbox::status::TERMINATED,
                         exitcode: 0,
-                        exception: "the gateway restarted and the sandbox's Space was gone".into(),
+                        exception: why.into(),
                     },
                 )
                 .await;
@@ -755,6 +781,10 @@ impl Modal {
 /// An ephemeral app's client heartbeats every 15 seconds; this many seconds
 /// without one and the app is over.
 pub const HEARTBEAT_GRACE_S: f64 = 90.0;
+
+/// The client of an ephemeral Volume, Dict or Queue heartbeats every 300
+/// seconds (`EPHEMERAL_OBJECT_HEARTBEAT_SLEEP`): three missed and it is gone.
+pub const OBJECT_GRACE_S: f64 = 1000.0;
 
 /// Seconds between housekeeping passes (`CUA_MODAL_REAP_INTERVAL_S` for tests).
 const REAP_INTERVAL_S: u64 = 15;
@@ -778,6 +808,7 @@ impl Modal {
                     a.stopped = true;
                 }
             });
+            self.fn_changed();
             let sbs: Vec<String> = self.db.read(|d| {
                 d.sandboxes
                     .values()
@@ -793,11 +824,14 @@ impl Modal {
         let gone_vols: Vec<db::VolumeRec> = self.db.read(|d| {
             d.volumes
                 .values()
-                .filter(|v| v.ephemeral && now - v.heartbeat_at > self.cfg.heartbeat_grace_s)
+                .filter(|v| v.ephemeral && now - v.heartbeat_at > self.cfg.object_grace_s)
                 .cloned()
                 .collect()
         });
         for v in gone_vols {
+            if self.volume_mounted(&v.id) {
+                continue;
+            }
             let who = self.identity_of_key(&v.key_id).await;
             let caller = Caller(
                 KeyEntry {
@@ -808,16 +842,22 @@ impl Modal {
                 },
                 false,
             );
-            self.vol_purge(&caller, &v).await;
-            self.db.write(|d| d.volumes.remove(&v.id));
+            match self.vol_purge(&caller, &v).await {
+                Ok(()) => {
+                    self.db.write(|d| d.volumes.remove(&v.id));
+                }
+                // Kept with what is left of it: the next pass tries again.
+                Err(e) => tracing::warn!("compat: deleting volume {}: {e}", v.id),
+            }
         }
         self.db.write(|d| {
             d.dicts
-                .retain(|_, x| !x.ephemeral || now - x.heartbeat_at <= self.cfg.heartbeat_grace_s);
+                .retain(|_, x| !x.ephemeral || now - x.heartbeat_at <= self.cfg.object_grace_s);
             d.queues
-                .retain(|_, x| !x.ephemeral || now - x.heartbeat_at <= self.cfg.heartbeat_grace_s);
+                .retain(|_, x| !x.ephemeral || now - x.heartbeat_at <= self.cfg.object_grace_s);
         });
         self.expire_images().await;
+        self.drop_old_calls(now);
         self.blobs.sweep();
     }
 }

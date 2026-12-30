@@ -4,19 +4,19 @@
 //! What trajectory recording photographs and walks on macOS.
 
 use crate::ax::bindings::{element_screen_center, AXUIElementRef};
-use crate::os::native::Native;
-use cua_driver_core::image_utils::CapturedImage;
+use crate::os::Native;
+use cua_driver_core::image_utils::RgbaFrame;
 use cua_driver_core::recording::{
-    app_state_json, recorded_element, EvidenceSource, StateCaptureBudget, CAPTURE_FAILED,
+    app_state_json, recorded_element, ElementAddress, EvidenceSource, StateCaptureBudget,
+    CAPTURE_FAILED,
 };
-use serde_json::Value;
 
 impl EvidenceSource for Native {
     fn screenshot(
         &self,
         window_id: Option<u64>,
         pid: Option<i64>,
-    ) -> Result<CapturedImage, &'static str> {
+    ) -> Result<RgbaFrame, &'static str> {
         let main_window = |pid: i64| {
             let window_id = crate::windows::resolve_main_window_id(pid as i32).ok()?;
             crate::capture::screenshot_window_image(window_id).ok()
@@ -74,14 +74,12 @@ impl EvidenceSource for Native {
 
     fn element(
         &self,
-        pid: i64,
-        args: &Value,
+        address: ElementAddress<'_>,
         capture_point: bool,
     ) -> Option<(u64, Option<(f64, f64)>)> {
         recorded_element(
             &self.state.snapshots,
-            i32::try_from(pid).ok()?,
-            args,
+            address,
             capture_point,
             |window_id, _, element| {
                 let (sx, sy) =

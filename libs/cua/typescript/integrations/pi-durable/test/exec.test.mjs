@@ -195,3 +195,61 @@ test("a command without a positive epoch is a caller's bug, not an unfenced comm
     assert.equal(spacesd.spawned.length, 0)
   }
 })
+
+test("an abort while the command is being spawned still kills it", async () => {
+  const process = new FakeProcess([])
+  const { controller, context: aborting } = abortable()
+  const spacesd = new FakeSpacesd(() => {
+    controller.abort()
+    setTimeout(() => process.push(exit({ code: 0 })), 10)
+    return process
+  })
+  const result = await execOnSpacesd(spacesd, request({ requestId: "r1" }), aborting)
+  assert.equal(result.error?.code, "aborted")
+  assert.equal(spacesd.calls[0]?.[0], "ProcessService/SignalProcess")
+})
+
+test("output waits in the guest while the spill file is slow", async () => {
+  const chunk = out("x".repeat(1 << 20))
+  let read = 0
+  const process = new FakeProcess([])
+  process.nextEvent = async () => (++read <= 64 ? chunk : exit({ code: 0 }))
+  let release
+  const slow = new Promise((resolve) => (release = resolve))
+  let written = 0
+  const running = execOnSpacesd(
+    new FakeSpacesd(() => process),
+    request({
+      options: { spill: { afterBytes: 1, afterLines: 1 } },
+      spillTo: async () => "/tmp/pi-output-1.log",
+      append: async (_path, bytes) => {
+        await slow
+        written += bytes.length
+      },
+    }),
+    context,
+  )
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.ok(read < 16, `${read} MiB were read ahead of the spill file`)
+  release()
+  assert.equal((await running).value.spillPath, "/tmp/pi-output-1.log")
+  assert.equal(written, 64 << 20)
+})
+
+test("without the login environment, an unset variable stays unset", async () => {
+  const spacesd = new FakeSpacesd(() => [exit({ code: 0 })])
+  await execOnSpacesd(spacesd, request({ options: { inheritEnv: false, env: { A: "1", TOKEN: undefined } } }), context)
+  const [command] = spacesd.spawned
+  assert.deepEqual([command.program, ...command.args], ["env", "-i", "A=1", "bash", "-c", "echo hi"])
+})
+
+test("a command that crashes ends like in a shell, with 128 + the signal's number", async () => {
+  const ended = async (info) => execOnSpacesd(new FakeSpacesd(() => [exit(info)]), request(), context)
+  // `signal` has no name for SIGSEGV; the number is always there.
+  assert.deepEqual(await ended({ signalNumber: 11, signalName: "SEGV" }), { ok: true, value: { exitCode: 139 } })
+  // The number is the guest's own: SIGUSR1 is 30 on macOS.
+  assert.deepEqual(await ended({ signal: "usr1", signalNumber: 30, signalName: "USR1" }), { ok: true, value: { exitCode: 158 } })
+  // A cua-spacesd without the number.
+  assert.deepEqual(await ended({ signal: "term" }), { ok: true, value: { exitCode: 143 } })
+  assert.equal((await ended({ signal: "unheard-of" })).error.code, "unknown")
+})

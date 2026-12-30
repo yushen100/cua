@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, Request, header};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 
 use crate::{
@@ -131,16 +131,16 @@ impl SpacesdClient {
             request.headers_mut().append(name, value);
         }
         let injector = HeaderInjector::new(&options.channel_config())?;
-        injector
-            .apply(&mut request)
-            .await
-            .map_err(|e| Error::Transport(e.to_string()))?;
         let client = self.http_client()?;
         let limit = call
             .max_response_bytes
             .unwrap_or(DEFAULT_HTTP_RESPONSE_LIMIT);
         let timeout = call.timeout.unwrap_or(DEFAULT_HTTP_TIMEOUT);
         let exchange = async {
+            injector
+                .apply(&mut request)
+                .await
+                .map_err(|e| Error::Transport(e.to_string()))?;
             let response = client
                 .request(request)
                 .await
@@ -165,8 +165,12 @@ impl SpacesdClient {
             let body = Limited::new(response.into_body(), limit)
                 .collect()
                 .await
-                .map_err(|_| {
-                    Error::Protocol("HTTP response exceeds the configured size limit".into())
+                .map_err(|e| {
+                    if e.is::<LengthLimitError>() {
+                        Error::Protocol("HTTP response exceeds the configured size limit".into())
+                    } else {
+                        Error::Transport(format!("the HTTP response broke off: {e}"))
+                    }
                 })?
                 .to_bytes()
                 .to_vec();

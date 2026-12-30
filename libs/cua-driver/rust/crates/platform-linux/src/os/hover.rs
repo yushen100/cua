@@ -4,28 +4,28 @@
 //! A pointer move without a button press.
 
 use super::{
-    backend::Native,
     budget::foreground_budget,
     cursor,
-    element::{rounded, screen_point, screenshot_scale},
+    element::{desktop_input_space, rounded, screen_point, screenshot_scale},
     refuse::worked,
+    Native,
 };
 use crate::{
     input::{
         action::spawn_blocking_bounded, clamp_hover_dwell, focus_guard::guarded,
-        send_real_pointer_hover, send_virtual_pointer_hover, HoverObservation, VirtualPointerHover,
+        focus_report::with_focus_guard, send_real_pointer_hover, send_virtual_pointer_hover,
+        HoverObservation, VirtualPointerHover,
     },
-    interaction::Front,
     wayland::{
         agent_seat::{self, Action, DeliveryRoute::Background},
-        is_wayland, seat_input, window_local_to_output, DesktopInputSpace,
+        is_wayland, seat_input, window_local_to_output,
     },
 };
-use async_trait::async_trait;
+use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::{ActionTransport, EvidenceKind},
     desktop_state::spawn_blocking,
-    os_backend::{notes, Aimed, DeliveryOutcome, Hover, Hovers, Input, Perform, Refusal},
+    os::{notes, Aimed, DeliveryOutcome, Hover, Input, Refusal},
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
 use std::{borrow::Cow, time::Duration};
@@ -40,12 +40,21 @@ pub(crate) enum Aim {
     },
 }
 
-#[async_trait]
-impl Perform<Hover> for Native {
-    type Aim = Aim;
+type Act = Aimed<Native, Hover, Aim>;
 
-    async fn on_screen(&self, input: Input<Self, Hover>) -> Result<DeliveryOutcome, Refusal> {
-        let at = rounded(input.point.unwrap_or_default());
+impl Native {
+    pub(super) async fn send_hover(&self, input: Input<Self, Hover>) -> Sent {
+        if input.desktop {
+            return self.hover_screen(input).await;
+        }
+        let act = Aimed::prepare(self, input, Self::hover_aim, Self::hover_show).await?;
+        self.bg_hover(act).await
+    }
+
+    async fn hover_screen(&self, input: Input<Self, Hover>) -> Result<DeliveryOutcome, Refusal> {
+        let at = input
+            .call
+            .desktop_pixel(input.point.unwrap_or_default(), f64::round);
         let wayland = is_wayland();
         // X11 with dwell_ms: move the user's real pointer, wait, and return
         // what the hover caused (the only way to see a GTK3 tooltip).
@@ -56,19 +65,14 @@ impl Perform<Hover> for Native {
             });
             return Ok(observed(worked(sent.await)?, &[]));
         }
+        let space = desktop_input_space(&input.call).await?;
         let sent = spawn_blocking_bounded("hover", foreground_budget(0), move |req| {
-            // Only the Wayland routes read the input space.
-            let space = if wayland {
-                DesktopInputSpace::current()?
-            } else {
-                DesktopInputSpace::default()
-            };
             crate::desktop::desktop().move_cursor_desktop(req, &space, at)
         });
         worked(sent.await).map(DeliveryOutcome::untargeted)
     }
 
-    async fn aim(&self, input: &Input<Self, Hover>) -> Result<Aim, Refusal> {
+    async fn hover_aim(&self, input: &Input<Self, Hover>) -> Result<Aim, Refusal> {
         let (x, y) = input.point.unwrap_or_default();
         let Some(xid) = input.window_id else {
             return Ok(Aim::Cursor((x, y)));
@@ -86,7 +90,7 @@ impl Perform<Hover> for Native {
         Ok(Aim::Window { xid, local, screen })
     }
 
-    async fn show(&self, act: &Aimed<Self, Hover>) {
+    async fn hover_show(&self, act: &Act) {
         let id = cursor::key(&act.input.call);
         let screen = match &act.aim {
             Aim::Cursor(screen) => {
@@ -102,19 +106,13 @@ impl Perform<Hover> for Native {
             cursor::reveal(&self.state, &id, x, y, false);
         }
     }
-
-    /// No hover needs the foreground.
-    fn front(&self, _act: &Aimed<Self, Hover>) -> Option<Front> {
-        None
-    }
 }
 
-#[async_trait]
-impl Hovers for Native {
+impl Native {
     /// X11 hovers through a second pointer of the agent's own, and Hyprland
     /// through the lane's agent seat. Neither touches the user's pointer,
     /// focus or stacking. Other desktops have no hover route.
-    async fn bg_hover(&self, act: Aimed<Self, Hover>) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_hover(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         let Aimed { input, aim } = act;
         let Aim::Window { xid, local, screen } = aim else {
             return Ok(DeliveryOutcome::untargeted(
@@ -183,9 +181,8 @@ async fn hover_x11(
         guarded(req, Some(pid), || {
             send_virtual_pointer_hover(req, &cursor_id, &hover)
         })
-        .map(|(seen, _)| seen)
     });
-    let seen = worked(sent.await)?;
+    let (seen, guard) = worked(sent.await)?;
     // Tooltip text from the accessibility tree, when a popup appeared.
     let texts = if seen.popups.is_empty() {
         Vec::new()
@@ -194,7 +191,7 @@ async fn hover_x11(
             .await
             .unwrap_or_default()
     };
-    Ok(observed(seen, &texts))
+    Ok(with_focus_guard(observed(seen, &texts), guard.as_ref()))
 }
 
 /// GTK 3 shows a tooltip only to the core pointer.
@@ -230,8 +227,8 @@ fn observed(seen: HoverObservation, tooltips: &[String]) -> DeliveryOutcome {
         let changed = format!("{pct:.1}% of the pixels around the point changed");
         sent = sent.evidence(EvidenceKind::ScreenshotComparison, changed);
     }
-    match seen.popups.into_iter().find_map(|shown| shown.png) {
-        Some(png) => sent.image(png),
+    match seen.popups.into_iter().find_map(|shown| shown.image) {
+        Some(frame) => sent.image(frame),
         None => sent,
     }
 }
@@ -241,17 +238,22 @@ fn observed(seen: HoverObservation, tooltips: &[String]) -> DeliveryOutcome {
 fn a_hover_reports_what_it_showed_and_which_pointer_moved() {
     use crate::input::{HoverPopup, PopupWindow};
     let seen = |own: bool, popup: bool| HoverObservation {
-        popups: Vec::from_iter(popup.then(|| HoverPopup {
-            popup: PopupWindow {
-                window: 7,
-                x: 1,
-                y: 2,
-                width: 30,
-                height: 10,
-                title: String::new(),
-                pid: Some(5),
-            },
-            png: Some(vec![1, 2, 3]),
+        popups: Vec::from_iter(popup.then(|| {
+            HoverPopup {
+                popup: PopupWindow {
+                    window: 7,
+                    x: 1,
+                    y: 2,
+                    width: 30,
+                    height: 10,
+                    title: String::new(),
+                    pid: Some(5),
+                },
+                image: Some(
+                    cua_driver_core::image_utils::RgbaFrame::from_bgra(vec![1, 2, 3, 255], 1, 1)
+                        .unwrap(),
+                ),
+            }
         })),
         hover_device_id: own.then_some(14),
         ..Default::default()
@@ -259,7 +261,7 @@ fn a_hover_reports_what_it_showed_and_which_pointer_moved() {
     let shown = observed(seen(true, true), &["AB-1234".to_owned()]);
     assert_eq!(shown.record.transport, ActionTransport::LinuxX11MpxUinput);
     assert_eq!(shown.notes, ["This appeared: tooltip \"AB-1234\"."]);
-    assert_eq!(shown.image, Some(vec![1, 2, 3]));
+    assert_eq!(shown.image.unwrap().pixels, [1, 2, 3, 255]);
 
     let none = observed(seen(true, false), &[]);
     assert_eq!(none.notes, [TOOLTIP_NEEDS_DESKTOP]);

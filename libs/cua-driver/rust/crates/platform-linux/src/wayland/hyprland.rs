@@ -8,8 +8,8 @@
 
 use crate::wayland_display::IpcCompositor::Hyprland;
 use anyhow::{bail, Context, Result};
-use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
-use cua_driver_core::os_backend;
+use cua_driver_core::image_utils::RgbaFrame;
+use cua_driver_core::os;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
@@ -544,30 +544,28 @@ fn windows_from_clients(clients: Vec<Client>, active: &HashSet<i64>) -> Result<V
 /// list always describe the same layout. Sizes and positions are
 /// desktop-frame (logical) pixels; positions are `None` for monitors outside
 /// the frame (standby). Mirrors are omitted: they repeat another output.
-pub fn screen_report() -> Result<(DesktopFrame, Vec<os_backend::Monitor>)> {
+pub fn screen_report() -> Result<(DesktopFrame, Vec<os::Monitor>)> {
     screen_report_from_monitors(query("j/monitors")?)
 }
 
 fn screen_report_from_monitors(
     monitors: Vec<DisplayMonitor>,
-) -> Result<(DesktopFrame, Vec<os_backend::Monitor>)> {
+) -> Result<(DesktopFrame, Vec<os::Monitor>)> {
     let frame = desktop_frame_from_monitors(&monitors)?;
     let report = monitor_report_for(&monitors, &frame);
     Ok((frame, report))
 }
 
-fn monitor_report_for(
-    monitors: &[DisplayMonitor],
-    frame: &DesktopFrame,
-) -> Vec<os_backend::Monitor> {
+fn monitor_report_for(monitors: &[DisplayMonitor], frame: &DesktopFrame) -> Vec<os::Monitor> {
     monitors
         .iter()
         .filter(|m| m.in_layout())
         .map(|m| {
             let size = m.logical_size().ok();
             let in_frame = frame.outputs.iter().any(|o| o.name == m.name);
-            os_backend::Monitor {
+            os::Monitor {
                 name: m.name.clone(),
+                primary: false,
                 size,
                 scale: m.scale,
                 powered: m.powered(),
@@ -679,7 +677,7 @@ fn pointer_space_from_monitors(
 /// The generic path is kept only once the layout is known to be a single
 /// output: if the monitor query fails, the capture fails too, rather than
 /// copying one output of what may be a multi-monitor desktop.
-pub(super) fn composite_desktop_capture() -> Option<Result<CapturedImage>> {
+pub(super) fn composite_desktop_capture() -> Option<Result<RgbaFrame>> {
     let monitors: Vec<DisplayMonitor> = match query("j/monitors") {
         Ok(monitors) => monitors,
         Err(error) => return Some(Err(error)),
@@ -698,20 +696,6 @@ pub(super) fn composite_desktop_capture() -> Option<Result<CapturedImage>> {
 /// (more than one monitor in the layout), read from one compositor snapshot.
 fn desktop_capture_plan(monitors: &[DisplayMonitor]) -> Result<(DesktopFrame, bool)> {
     Ok((desktop_frame_from_monitors(monitors)?, monitors.len() > 1))
-}
-
-pub(super) fn capture_output(name: &str) -> Result<image::RgbaImage> {
-    let out = std::process::Command::new("grim")
-        .args(["-t", "png", "-l", "0", "-o", name, "-"])
-        .output()
-        .context("grim is required for multi-monitor Hyprland desktop capture")?;
-    if !out.status.success() || out.stdout.is_empty() {
-        bail!(
-            "grim could not capture output {name}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    crate::capture::pixels(CapturedImage::Png(out.stdout))
 }
 
 /// wl_output transform of the single active output. Full-display screencopy
@@ -1724,7 +1708,7 @@ mod tests {
             width: 800,
             height: 600,
         }];
-        frame.rebase_windows(&mut windows);
+        crate::os::screen::rebase_windows(&mut windows, (frame.x, frame.y));
         assert_eq!((windows[0].x, windows[0].y), (100, 36));
 
         // A window whose geometry the compositor did not report stays unknown.
@@ -1732,7 +1716,7 @@ mod tests {
         windows[0].y = 0;
         windows[0].width = 0;
         windows[0].height = 0;
-        frame.rebase_windows(&mut windows);
+        crate::os::screen::rebase_windows(&mut windows, (frame.x, frame.y));
         assert_eq!((windows[0].x, windows[0].y), (0, 0));
     }
 

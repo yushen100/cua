@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import email
 import io
 import json
 import os
+import re
 import socket
 import subprocess
+import threading
 import urllib.request
 import urllib.response
 from concurrent import futures
 from pathlib import Path
+from types import SimpleNamespace
 
 import grpc
 import pytest
@@ -196,6 +200,30 @@ async def test_every_call_carries_the_discovered_token(running_dir, emulator):
     list(transport._stub.streamScreenshot(pb2.ImageFormat()))
     await transport.disconnect()
     assert seen == [f"Bearer {TOKEN}"] * 4
+
+
+@pytest.mark.parametrize("error", [RuntimeError("emulator went away"), asyncio.CancelledError()])
+async def test_a_gesture_that_fails_lifts_its_fingers(monkeypatch, error):
+    transport = grpc_emulator.GRPCEmulatorTransport(token=TOKEN)
+    transport._stub = object()
+    sent = []
+
+    async def send_touch(event):
+        sent.append([(t.x, t.y, t.pressure) for t in event.touches])
+        if len(sent) == 3:
+            raise error
+
+    monkeypatch.setattr(transport, "_send_touch", send_touch)
+    fingers = [{"start": [0, 0], "end": [100, 0]}, {"start": [0, 50], "end": [100, 50]}]
+    with pytest.raises(type(error)):
+        await transport.send("multitouch_gesture", fingers=fingers, steps=4, duration_ms=0)
+    assert len(sent) == 4 and sent[-1] == [(50, 0, 0), (50, 50, 0)]
+
+    sent.clear()
+    error = None
+    sent += [None] * 3  # past the failure
+    await transport.send("multitouch_gesture", fingers=fingers, steps=2, duration_ms=0)
+    assert [frame[0] for frame in sent[3:]] == [(0, 0, 1), (50, 0, 1), (100, 0, 1), (100, 0, 0)]
 
 
 async def test_refuses_to_connect_without_a_token(running_dir, emulator):
@@ -611,6 +639,22 @@ async def test_plain_http_apk_is_refused(url):
         await android.AndroidEmulatorRuntime._resolve_apk(url)
 
 
+async def test_the_credentials_of_an_apk_url_are_not_shown(monkeypatch, tmp_path, caplog):
+    def refuse(*_):
+        raise OSError("offline")
+
+    monkeypatch.setattr(android, "cua_home", lambda: tmp_path)
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", refuse)
+    caplog.set_level("DEBUG")
+    secret = "me:s3cret@example.com/a.apk?sig=s3cret"
+    with pytest.raises(OSError):
+        await android.AndroidEmulatorRuntime._resolve_apk(f"https://{secret}")
+    with pytest.raises(ValueError) as refused:
+        await android.AndroidEmulatorRuntime._resolve_apk(f"http://{secret}")
+    for text in (caplog.text, str(refused.value)):
+        assert "example.com/a.apk" in text and "s3cret" not in text
+
+
 def test_http_apk_opt_in_is_loopback_only(monkeypatch):
     monkeypatch.setenv("CUA_ALLOW_LOCALHOST_HTTP_APK", "1")
     android._check_apk_url("http://127.0.0.1:8000/a.apk")
@@ -679,5 +723,178 @@ async def test_https_apk_never_redirects_to_localhost_http(monkeypatch, tmp_path
     url = "https://example.com/a.apk"
     with pytest.raises(ValueError, match="insecure redirect"):
         await android.AndroidEmulatorRuntime._resolve_apk(url)
-    assert opened == [(url, android._APK_DOWNLOAD_TIMEOUT)]
+    assert opened == [(url, android.STALL_TIMEOUT)]
     assert not list((tmp_path / "cua-sandbox" / "apk-cache").iterdir())
+
+
+async def test_a_truncated_apk_is_not_cached(monkeypatch, tmp_path):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    class Truncated(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b"half")
+
+        def log_message(self, *args):
+            pass
+
+    monkeypatch.setenv("CUA_ALLOW_LOCALHOST_HTTP_APK", "1")
+    monkeypatch.setattr(android, "cua_home", lambda: tmp_path)
+    server = HTTPServer(("127.0.0.1", 0), Truncated)
+    Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(RuntimeError, match="ended after 4 of 100 bytes"):
+            await android.AndroidEmulatorRuntime._resolve_apk(
+                f"http://127.0.0.1:{server.server_port}/a.apk"
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert list((tmp_path / "cua-sandbox" / "apk-cache").iterdir()) == []
+
+
+# -- a slow or noisy emulator --------------------------------------------------
+
+
+async def test_the_emulator_never_writes_to_a_pipe_nobody_reads(host, monkeypatch):
+    popen = android.subprocess.Popen
+    streams = []
+
+    def spawn(argv, **kwargs):
+        streams.append(kwargs["stderr"])
+        return popen(argv, **kwargs)
+
+    monkeypatch.setattr(android.subprocess, "Popen", spawn)
+    runtime = android.AndroidEmulatorRuntime(adb_port=5555)
+    await runtime.start(Image.android(), "box")
+    (errors,) = streams
+    assert errors is not subprocess.PIPE
+    await runtime.stop("box")
+    assert errors.closed
+
+
+async def test_a_crash_on_launch_reports_what_the_emulator_wrote(host, monkeypatch):
+    def spawn(argv, **kwargs):
+        kwargs["stderr"].write(b"no \xff hypervisor")
+        return FakeProc(exit_code=1)
+
+    monkeypatch.setattr(android.subprocess, "Popen", spawn)
+    with pytest.raises(RuntimeError, match="crashed on launch: no \ufffd hypervisor"):
+        await android.AndroidEmulatorRuntime(adb_port=5555).start(Image.android(), "box")
+
+
+async def test_an_adb_that_hangs_during_boot_is_asked_again(monkeypatch, tmp_path):
+    answers = iter([subprocess.TimeoutExpired("adb", 10), "", "1\n"])
+    timeouts = []
+
+    def run(argv, **kwargs):
+        timeouts.append(kwargs.get("timeout"))
+        if "getprop" not in " ".join(argv):
+            raise subprocess.TimeoutExpired("adb", 10)  # the animation settings are optional
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return subprocess.CompletedProcess(argv, 0, answer, "")
+
+    async def no_wait(seconds):
+        pass
+
+    monkeypatch.setattr(android, "_sdk_path", lambda: tmp_path)
+    monkeypatch.setattr(android, "_find_bin", lambda sdk, name: name)
+    monkeypatch.setattr(android.subprocess, "run", run)
+    monkeypatch.setattr(android.asyncio, "sleep", no_wait)
+    runtime = android.AndroidEmulatorRuntime(adb_port=5555)
+    assert await runtime.is_ready(android.RuntimeInfo(host="localhost", api_port=5555)) is True
+    assert all(timeouts)
+
+
+async def test_a_hung_emulator_does_not_hang_the_caller(monkeypatch, running_dir):
+    release = threading.Event()
+
+    class Hung(pb2_grpc.EmulatorControllerServicer):
+        def getScreenshot(self, request, context):
+            release.wait(20)
+            return pb2.Image()
+
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+    pb2_grpc.add_EmulatorControllerServicer_to_server(Hung(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    monkeypatch.setattr(grpc_emulator, "_find_adb", lambda sdk_root=None: "adb")
+    monkeypatch.setattr(grpc_emulator, "_RPC_TIMEOUT", 0.3, raising=False)
+    transport = grpc_emulator.GRPCEmulatorTransport(host="127.0.0.1", grpc_port=port, token=TOKEN)
+    await transport.connect()
+    try:
+        with pytest.raises(grpc.RpcError) as error:
+            await asyncio.wait_for(transport.screenshot(), 10)
+        assert error.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED
+    finally:
+        release.set()
+        await transport.disconnect()
+        server.stop(None)
+
+
+async def test_adb_forwards_are_bounded(monkeypatch):
+    timeouts = []
+
+    def run(argv, **kwargs):
+        timeouts.append(kwargs.get("timeout"))
+        return subprocess.CompletedProcess(argv, 0, b"4000\n", b"")
+
+    monkeypatch.setattr(grpc_emulator.subprocess, "run", run)
+    transport = grpc_emulator.GRPCEmulatorTransport(token=TOKEN)
+    transport._adb = "adb"
+    await transport.close_tunnel(await transport.forward_tunnel(80))
+    assert len(timeouts) == 2 and all(timeouts)
+
+
+async def test_a_stopped_emulator_is_not_running_because_of_a_longer_name(monkeypatch):
+    processes = ["/sdk/emulator/qemu/qemu-system-aarch64 -avd box-2 -port 5554", "qemu -avd my.vm"]
+    names = ["box", "box-2", "my.vm", "my-vm"]
+    states = [
+        {"name": name, "runtime_type": "androidemulator", "status": "running"} for name in names
+    ]
+    monkeypatch.setattr(sandbox_state, "list_all", lambda: states)
+
+    def pgrep(command, **kwargs):
+        found = any(re.search(command[-1], line) for line in processes)
+        return subprocess.CompletedProcess(command, 0 if found else 1)
+
+    monkeypatch.setattr(subprocess, "run", pgrep)
+    vms = await android.AndroidEmulatorRuntime().list()
+    assert [vm["name"] for vm in vms if vm["status"] == "running"] == ["box-2", "my.vm"]
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "failed"])
+async def test_a_tap_always_lifts_the_finger(outcome):
+    loop, pressed, go = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    lifted, pressures = asyncio.Event(), []
+
+    def send_touch(event, timeout):
+        pressure = event.touches[0].pressure
+        pressures.append(pressure)
+        if not pressure:
+            loop.call_soon_threadsafe(lifted.set)
+            return
+        loop.call_soon_threadsafe(pressed.set)
+        go.wait(5)
+        if outcome == "failed":
+            raise TimeoutError("no answer")
+
+    transport = grpc_emulator.GRPCEmulatorTransport(token=TOKEN)
+    transport._stub = SimpleNamespace(sendTouch=send_touch)
+    tap = asyncio.ensure_future(transport.send("left_click", x=1, y=2))
+    await asyncio.wait_for(pressed.wait(), 5)
+    if outcome == "cancelled":
+        tap.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tap
+    go.set()
+    if outcome == "failed":
+        with pytest.raises(TimeoutError):
+            await tap
+    await asyncio.wait_for(lifted.wait(), 5)
+    assert pressures == [1, 0]

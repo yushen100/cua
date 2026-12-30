@@ -15,7 +15,7 @@
 //! The packages come from the lock files in `lsp/`: every one, dependencies
 //! included, at one version and checked against its hash.
 
-use super::stdio::{Out, Stdio};
+use super::stdio::{MAX_MESSAGE, Out, Stdio};
 use super::toolbox::{error, sandbox, workdir};
 use super::{Daytona, daemon_error, ok_json};
 use axum::Router;
@@ -26,13 +26,16 @@ use http::{HeaderMap, Response, StatusCode};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, oneshot};
 
 pub fn routes(d: Arc<Daytona>) -> Router {
     Router::new()
-        .route("/{id}/lsp/start", post(start))
+        .route(
+            "/{id}/lsp/start",
+            post(|d, id, h, b| crate::detached(start(d, id, h, b))),
+        )
         .route("/{id}/lsp/stop", post(stop))
         .route("/{id}/lsp/did-open", post(did_open))
         .route("/{id}/lsp/did-close", post(did_close))
@@ -52,8 +55,9 @@ pub fn frame(v: &Value) -> Vec<u8> {
     out
 }
 
-/// Pulls the complete messages out of `buf`, leaving a partial one.
-pub fn unframe(buf: &mut Vec<u8>) -> Vec<Value> {
+/// Pulls the complete messages out of `buf`, leaving a partial one. An error
+/// when it can never be completed within [`MAX_MESSAGE`].
+pub fn unframe(buf: &mut Vec<u8>) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     while let Some(h_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
         let head = String::from_utf8_lossy(&buf[..h_end]).into_owned();
@@ -68,15 +72,21 @@ pub fn unframe(buf: &mut Vec<u8>) -> Vec<Value> {
             buf.drain(..h_end + 4);
             continue;
         };
+        if len > MAX_MESSAGE {
+            return Err(format!("a message of {len} bytes"));
+        }
         if buf.len() < h_end + 4 + len {
-            break;
+            return Ok(out);
         }
         let body: Vec<u8> = buf.drain(..h_end + 4 + len).skip(h_end + 4).collect();
         if let Ok(v) = serde_json::from_slice::<Value>(&body) {
             out.push(v);
         }
     }
-    out
+    if buf.len() > MAX_MESSAGE {
+        return Err("a header without an end".into());
+    }
+    Ok(out)
 }
 
 // ── the client ───────────────────────────────────────────────────────────
@@ -86,6 +96,8 @@ pub struct Server {
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
     opened: Mutex<std::collections::HashSet<String>>,
+    /// The process ended: `start` makes a new one.
+    ended: AtomicBool,
     #[allow(dead_code)]
     pub root: String,
     pub language: String,
@@ -97,6 +109,31 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// The running server for `key`.
+    async fn live(&self, key: &(String, String, String)) -> Option<Arc<Server>> {
+        let mut m = self.servers.lock().await;
+        if m.get(key)?.ended.load(Ordering::Acquire) {
+            m.remove(key);
+        }
+        m.get(key).cloned()
+    }
+
+    /// Registers `server`, or hands it back when `key` has a running one.
+    async fn add(
+        &self,
+        key: (String, String, String),
+        server: Arc<Server>,
+    ) -> Result<(), Arc<Server>> {
+        let mut m = self.servers.lock().await;
+        if m.get(&key)
+            .is_some_and(|s| !s.ended.load(Ordering::Acquire))
+        {
+            return Err(server);
+        }
+        m.insert(key, server);
+        Ok(())
+    }
+
     pub async fn drop_sandbox(&self, sandbox_id: &str) {
         let gone: Vec<Arc<Server>> = {
             let mut m = self.servers.lock().await;
@@ -107,9 +144,13 @@ impl Registry {
                 .collect();
             keys.iter().filter_map(|k| m.remove(k)).collect()
         };
-        for s in gone {
-            s.proc.kill().await;
-        }
+        // The sandbox goes too: its deletion does not wait for a guest that
+        // may not answer.
+        tokio::spawn(async move {
+            for s in gone {
+                s.proc.kill().await;
+            }
+        });
     }
 }
 
@@ -122,8 +163,17 @@ impl Server {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
-        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
-            .await?;
+        let sent = self
+            .send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        // Looked at after the insert: `pump` marks the end before it answers
+        // what is pending.
+        if self.ended.load(Ordering::Acquire) || sent.is_err() {
+            self.pending.lock().await.remove(&id);
+            return Err(sent
+                .err()
+                .unwrap_or_else(|| "the language server ended".into()));
+        }
         match tokio::time::timeout(t, rx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => Err("the language server ended".into()),
@@ -148,10 +198,18 @@ impl Server {
     async fn pump(self: Arc<Self>) {
         let mut buf: Vec<u8> = Vec::new();
         loop {
-            match self.proc.next(Duration::from_secs(24 * 3600)).await {
+            match self.proc.next().await {
                 Some(Out::Stdout(b)) => {
                     buf.extend_from_slice(&b);
-                    for m in unframe(&mut buf) {
+                    let messages = match unframe(&mut buf) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            tracing::warn!("compat: ending a language server that sent {e}");
+                            self.proc.kill().await;
+                            return self.end().await;
+                        }
+                    };
+                    for m in messages {
                         if let (Some(id), Some(method)) =
                             (m.get("id"), m.get("method").and_then(Value::as_str))
                         {
@@ -181,14 +239,15 @@ impl Server {
                 Some(Out::Stderr(b)) => {
                     tracing::debug!("compat: lsp: {}", String::from_utf8_lossy(&b).trim_end());
                 }
-                Some(Out::Exit(_)) | None => {
-                    let mut p = self.pending.lock().await;
-                    for (_, tx) in p.drain() {
-                        let _ = tx.send(Err("the language server ended".into()));
-                    }
-                    return;
-                }
+                Some(Out::Exit(_)) | None => return self.end().await,
             }
+        }
+    }
+
+    async fn end(&self) {
+        self.ended.store(true, Ordering::Release);
+        for (_, tx) in self.pending.lock().await.drain() {
+            let _ = tx.send(Err("the language server ended".into()));
         }
     }
 }
@@ -337,7 +396,7 @@ async fn start(
         Ok(x) => x,
         Err(e) => return e,
     };
-    if d.lsp.servers.lock().await.contains_key(&key) {
+    if d.lsp.live(&key).await.is_some() {
         return ok_json(json!({}));
     }
     let driver = d.drivers.of(&r.id, &c).await;
@@ -362,15 +421,7 @@ async fn start(
             ));
         }
     }
-    let mut env: HashMap<String, String> = r.env_vars.clone().into_iter().collect();
-    env.insert(
-        "PATH".into(),
-        format!(
-            "$HOME/.local/bin:{}",
-            std::env::var("PATH").unwrap_or_default()
-        ),
-    );
-    let mut argv = vec![
+    let argv = vec![
         "/bin/sh".to_string(),
         "-c".into(),
         format!(
@@ -382,8 +433,8 @@ async fn start(
         &c,
         &driver,
         &user,
-        std::mem::take(&mut argv),
-        HashMap::new(),
+        argv,
+        r.env_vars.clone().into_iter().collect(),
         root.clone(),
     )
     .await
@@ -396,6 +447,7 @@ async fn start(
         next_id: AtomicU64::new(1),
         pending: Mutex::default(),
         opened: Mutex::default(),
+        ended: AtomicBool::new(false),
         root: root.clone(),
         language: lang.to_string(),
     });
@@ -423,7 +475,10 @@ async fn start(
         return lsp_error(format!("the language server did not initialize: {e}"));
     }
     let _ = server.notify("initialized", json!({})).await;
-    d.lsp.servers.lock().await.insert(key, server);
+    // Another start may have been faster: one server per project.
+    if let Err(spare) = d.lsp.add(key, server).await {
+        spare.proc.kill().await;
+    }
     ok_json(json!({}))
 }
 
@@ -449,7 +504,7 @@ async fn lookup(
         ));
     };
     let (r, c, user, key, root) = key_of(d, headers, id, lang, project).await?;
-    let s = d.lsp.servers.lock().await.get(&key).cloned();
+    let s = d.lsp.live(&key).await;
     match s {
         Some(s) => {
             let driver = d.drivers.of(&r.id, &c).await;
@@ -492,7 +547,9 @@ async fn stop(
         Ok(x) => x,
         Err(e) => return e,
     };
-    if let Some(s) = d.lsp.servers.lock().await.remove(&key) {
+    // Not held while the server ends: it is every sandbox's lock.
+    let server = d.lsp.servers.lock().await.remove(&key);
+    if let Some(s) = server {
         let _ = tokio::time::timeout(
             Duration::from_secs(5),
             s.request("shutdown", Value::Null, Duration::from_secs(5)),
@@ -833,9 +890,9 @@ mod tests {
         let all: Vec<u8> = a.iter().chain(b.iter()).copied().collect();
         for cut in 0..all.len() {
             let mut buf = all[..cut].to_vec();
-            let mut got = unframe(&mut buf);
+            let mut got = unframe(&mut buf).unwrap();
             buf.extend_from_slice(&all[cut..]);
-            got.extend(unframe(&mut buf));
+            got.extend(unframe(&mut buf).unwrap());
             assert_eq!(got.len(), 2, "cut at {cut}");
             assert_eq!(got[0]["result"], "héllo");
             assert!(buf.is_empty());
@@ -853,6 +910,14 @@ mod tests {
         assert_eq!(s.as_array().unwrap().len(), 2);
         assert_eq!(s[1]["name"], "m");
         assert_eq!(s[1]["location"]["uri"], "file:///b.py");
+    }
+
+    #[test]
+    fn a_length_nothing_can_hold_is_an_error() {
+        for len in [usize::MAX, MAX_MESSAGE + 1] {
+            let mut buf = format!("Content-Length: {len}\r\n\r\n{{}}").into_bytes();
+            assert!(unframe(&mut buf).is_err(), "{len}");
+        }
     }
 
     #[test]
@@ -954,7 +1019,7 @@ mod tests {
         fn frame_roundtrips(s in "\\PC{0,200}", n in 0i64..1000) {
             let v = json!({"jsonrpc": "2.0", "id": n, "result": s});
             let mut buf = frame(&v);
-            let got = unframe(&mut buf);
+            let got = unframe(&mut buf).unwrap();
             prop_assert_eq!(got, vec![v]);
         }
     }

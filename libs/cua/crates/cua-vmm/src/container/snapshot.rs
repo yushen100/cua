@@ -30,7 +30,9 @@
 //! * **Warm starts.** The first start of a configuration (image, size,
 //!   ports, environment) boots cold, and a background *golden* container of
 //!   the same configuration, holding a throwaway token, is booted to
-//!   readiness and checkpointed. Later starts of that configuration restore
+//!   readiness and checkpointed. It runs the Space's command with the Space's
+//!   environment, so it is created and started as a Space is, under the same
+//!   network rules, on a network of its own. Later starts of that configuration restore
 //!   it (golden secret rotated to the Space's token at once). Up to
 //!   [`MAX_GOLDEN`] are kept.
 //!
@@ -55,11 +57,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    LABEL_CREATED, LABEL_HOME, LABEL_KIND, LABEL_MANAGED, LABEL_NAME, LABEL_SANDBOX, engine_err,
-    is_not_found,
+    ContainerRuntime, CreateEgress, CreatedContainer, LABEL_CREATED, LABEL_HOME, LABEL_KIND,
+    LABEL_MANAGED, LABEL_NAME, LABEL_SANDBOX, egress, engine_err, is_not_found,
 };
+use crate::egress::EgressPolicy;
 use crate::error::{Result, VmmError};
 use crate::host;
+use crate::network::NetworkSettings;
 use crate::types::StartSpec;
 
 /// The engine's runtime name of the wrapper.
@@ -93,6 +97,8 @@ const HELPER_IDLE_SCRIPT: &str =
     "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait \"$!\" || exit $?; done";
 /// Golden checkpoints kept per cua home (oldest removed first).
 pub const MAX_GOLDEN: usize = 4;
+/// The [`LABEL_KIND`] of the containers golden checkpoints are recorded from.
+pub(super) const KIND_GOLDEN: &str = "golden";
 /// Turns warm starts off (`0`).
 pub const WARM_ENV: &str = "CUA_GVISOR_WARM";
 /// `CUA_GVISOR_FILES=discard` starts gVisor Spaces under the `cua-runsc`
@@ -292,20 +298,7 @@ pub fn write_record(kind: &str, rec: &SnapRecord) -> Result<()> {
         );
     }
     let p = d.join(format!("{}.json", rec.name));
-    let tmp = d.join(format!(".{}.json.tmp", rec.name));
-    {
-        use std::io::Write;
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            o.mode(0o600);
-        }
-        let mut f = o.open(&tmp)?;
-        f.write_all(&serde_json::to_vec_pretty(rec).map_err(|e| VmmError::other(e.to_string()))?)?;
-    }
-    std::fs::rename(tmp, p)?;
+    host::write_private(&p, &serde_json::to_vec_pretty(rec)?)?;
     Ok(())
 }
 
@@ -339,6 +332,8 @@ pub fn golden_key(
     env: &BTreeMap<String, String>,
     command: Option<&Vec<String>>,
     runsc: &str,
+    policy: &EgressPolicy,
+    network: Option<&NetworkSettings>,
 ) -> String {
     let mut ports = ports.to_vec();
     ports.sort_unstable();
@@ -349,7 +344,8 @@ pub fn golden_key(
         .filter(|(k, _)| !TOKEN_KEYS.contains(&k.as_str()))
         .collect();
     let doc = serde_json::json!({
-        "v": 1,
+        // 1: recorded without the Space's network rules.
+        "v": 2,
         "wrapper": WRAPPER_VERSION,
         "image": image_id,
         "cpus": cpus,
@@ -359,37 +355,12 @@ pub fn golden_key(
         "env": env,
         "command": command,
         "runsc": runsc,
+        // What the recorded container could reach.
+        "egress": policy,
+        "network": network.map(NetworkSettings::rules_only),
     });
     let h = Sha256::digest(doc.to_string().as_bytes());
     h.iter().take(12).map(|b| format!("{b:02x}")).collect()
-}
-
-/// `n` random bytes from the OS.
-pub fn random_bytes(n: usize) -> Vec<u8> {
-    use std::io::Read;
-    let mut b = vec![0u8; n];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-        && f.read_exact(&mut b).is_ok()
-    {
-        return b;
-    }
-    // No /dev/urandom (Windows): hash the clock and a counter.
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let mut out = Vec::with_capacity(n);
-    while out.len() < n {
-        let c = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        out.extend_from_slice(&Sha256::digest(format!("{t}:{c}:{}", std::process::id())));
-    }
-    out.truncate(n);
-    out
-}
-
-pub fn random_hex(n: usize) -> String {
-    random_bytes(n).iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// The helper image: empty directories that Docker/runc mount into (so the
@@ -547,7 +518,7 @@ fn owned_golden_id<'a>(
     let l = i.config.as_ref()?.labels.as_ref()?;
     let get = |k: &str| l.get(k).map(String::as_str);
     let golden = match get(LABEL_KIND) {
-        Some("golden") => true,
+        Some(KIND_GOLDEN) => true,
         Some("sandbox") => !l.contains_key(LABEL_SANDBOX),
         _ => false,
     };
@@ -848,7 +819,7 @@ pub async fn give_identity(
     let script = "h=$(cat /etc/hostname 2>/dev/null) && [ -n \"$h\" ] && hostname \"$h\" 2>/dev/null; \
                   for f in /etc/machine-id /var/lib/dbus/machine-id; do \
                   [ -f \"$f\" ] && [ ! -L \"$f\" ] && printf '%s\\n' \"$1\" > \"$f\"; done; true";
-    let machine_id = random_hex(16);
+    let machine_id = host::random_hex(16)?;
     let exec = super::DockerExec {
         docker: docker.clone(),
         container: id.to_string(),
@@ -877,7 +848,7 @@ pub async fn give_identity(
             nanos: now.subsec_nanos() as i32,
         }),
         new_machine: true,
-        entropy: random_bytes(32),
+        entropy: host::random_bytes(32)?,
         labels: [("sandbox".to_string(), name.to_string())].into(),
         ..Default::default()
     };
@@ -1072,6 +1043,7 @@ impl super::ContainerRuntime {
         name: &str,
         rec: &SnapRecord,
         labels: std::collections::HashMap<String, String>,
+        kept: Option<super::egress::Kept>,
     ) -> Result<()> {
         let mut spec = rec.start_spec(name);
         spec.container_runtime = Some("runsc".into());
@@ -1083,7 +1055,7 @@ impl super::ContainerRuntime {
                 labels,
                 None,
                 Some(&rec.dir),
-                super::CreateEgress::Existing { resolv_key: None },
+                super::CreateEgress::Planned(kept),
             )
             .await?;
         Ok(())
@@ -1143,6 +1115,8 @@ impl super::ContainerRuntime {
             &spec.env,
             spec.command.as_ref(),
             &sup.runsc,
+            &spec.egress,
+            spec.network.as_ref(),
         );
         let record = read_record("golden", &format!("golden-{key}"))
             .filter(|r| r.engine == self.endpoint.uri && r.image_id == image_id);
@@ -1179,15 +1153,12 @@ impl super::ContainerRuntime {
             b.push(plan.key.clone());
         }
         let sup = self.support().await.clone();
-        let engine_cpus = self.engine_cpus().await;
         let job = GoldenJob {
-            docker: self.docker.clone(),
-            engine: self.endpoint.uri.clone(),
+            rt: self.detached().await,
             dir: Self::snap_dir(&sup, &format!("golden-{}", plan.key)),
             reference: reference.to_string(),
             spec: spec.clone(),
             plan,
-            engine_cpus,
         };
         tokio::spawn(async move {
             let key = job.plan.key.clone();
@@ -1212,33 +1183,29 @@ impl super::ContainerRuntime {
 
 /// One golden recording ([`super::ContainerRuntime::spawn_golden`]).
 struct GoldenJob {
-    docker: Docker,
-    engine: String,
+    rt: ContainerRuntime,
     dir: String,
     reference: String,
     spec: StartSpec,
     plan: GoldenPlan,
-    engine_cpus: i64,
 }
 
 impl GoldenJob {
     async fn run(self) -> Result<()> {
         let name = format!("cua-golden-{}", self.plan.key);
         self.remove_stale(&name).await?;
-        let id = self.create(&name).await?;
-        let r = self.record(&id).await;
-        if let Err(e) = self.remove(&id).await {
-            tracing::warn!(container = name, error = %e, "could not remove a golden container");
-        }
+        let made = self.create(&name).await?;
+        let r = self.record(&name, &made.id).await;
+        self.rt.discard_created(&name, &made).await;
         let rec = r?;
         write_record("golden", &rec)?;
         // Keep the newest few of this home's golden checkpoints.
         let mine: Vec<SnapRecord> = records("golden");
         if mine.len() > MAX_GOLDEN {
-            let helper = Helper::new(self.docker.clone());
+            let helper = self.rt.helper();
             for old in &mine[..mine.len() - MAX_GOLDEN] {
                 remove_record("golden", &old.name);
-                if old.engine == self.engine {
+                if old.engine == self.rt.endpoint.uri {
                     let _ = helper.remove(&[&old.dir]).await;
                 }
             }
@@ -1246,92 +1213,73 @@ impl GoldenJob {
         Ok(())
     }
 
-    /// Removes container `id` and its anonymous volumes; one that is gone is fine.
-    async fn remove(&self, id: &str) -> Result<()> {
-        let opts = bollard::query_parameters::RemoveContainerOptions {
-            force: true,
-            v: true,
-            ..Default::default()
-        };
-        match self.docker.remove_container(id, Some(opts)).await {
-            Ok(()) => Ok(()),
-            Err(e) if is_not_found(&e) => Ok(()),
-            Err(e) => Err(engine_err(e)),
-        }
-    }
-
     /// Removes the golden container `name` an interrupted recording of this
     /// cua home left. Any other container of that name is left alone (another
     /// home may be recording the same configuration right now).
     async fn remove_stale(&self, name: &str) -> Result<()> {
-        let i = match self.docker.inspect_container(name, None).await {
-            Ok(i) => i,
-            Err(e) if is_not_found(&e) => return Ok(()),
-            Err(e) => return Err(engine_err(e)),
+        let Some(i) = self.rt.inspect(name).await? else {
+            return Ok(());
         };
-        match owned_golden_id(name, &super::home_tag(), &i) {
-            Some(id) => self.remove(id).await,
-            None => Err(VmmError::AlreadyExists(name.to_string())),
+        let Some(id) = owned_golden_id(name, &super::home_tag(), &i) else {
+            return Err(VmmError::AlreadyExists(name.to_string()));
+        };
+        if !self.rt.remove_force(id).await {
+            return Err(VmmError::Engine(format!(
+                "could not remove {name}, which an interrupted recording left"
+            )));
         }
+        let binds = i.host_config.as_ref().and_then(|h| h.binds.as_ref());
+        self.rt
+            .unpolice(
+                name,
+                egress::labelled_mac(&i).as_deref(),
+                egress::resolv_bind_key(binds).as_deref(),
+            )
+            .await;
+        Ok(())
     }
 
-    /// Creates the golden container `name` and returns its id.
-    async fn create(&self, name: &str) -> Result<String> {
+    /// Creates the golden container `name`: the Space's configuration and
+    /// network rules, with a token, no published ports and a tree of its own.
+    async fn create(&self, name: &str) -> Result<CreatedContainer> {
         // The golden container's token: random, used by nothing but the
         // restore that rotates it away at once.
-        let secret = random_hex(24);
+        let secret = host::random_hex(24)?;
         let mut spec = self.spec.clone();
         spec.name = name.to_string();
         spec.ports.clear();
+        spec.tree = None;
+        // Under the wrapper, which takes the checkpoint.
+        spec.keep_files = Some(false);
         for k in TOKEN_KEYS {
             if let Some(v) = spec.env.get_mut(k) {
                 *v = secret.clone();
             }
         }
-        let mut body = super::create_body(
-            name,
-            &self.reference,
-            &spec,
-            Default::default(),
-            WRAPPER_RUNTIME.to_string(),
-        );
-        // Not a sandbox: `list` and the disk view skip it. Set on the body,
-        // which labels everything it makes a sandbox.
-        if let Some(l) = body.labels.as_mut() {
-            l.remove(super::LABEL_BACKEND);
-            l.remove(LABEL_SANDBOX);
-            l.insert(LABEL_KIND.to_string(), "golden".to_string());
-        }
-        if let Some(hc) = body.host_config.as_mut() {
-            hc.nano_cpus = hc
-                .nano_cpus
-                .map(|n| super::cap_nano_cpus(n, self.engine_cpus));
-        }
-        let made = self
-            .docker
-            .create_container(
-                Some(CreateContainerOptions {
-                    name: Some(name.to_string()),
-                    platform: String::new(),
-                }),
-                body,
+        spec.labels
+            .insert(LABEL_KIND.to_string(), KIND_GOLDEN.to_string());
+        self.rt
+            .create(
+                name,
+                &self.reference,
+                &spec,
+                Default::default(),
+                ContainerRuntime::platform_for(&spec),
+                None,
+                CreateEgress::Fresh,
             )
             .await
-            .map_err(engine_err)?;
-        super::created_id(name, made)
     }
 
-    /// Boots golden container `id` to readiness and checkpoints it.
-    async fn record(&self, id: &str) -> Result<SnapRecord> {
-        self.docker
-            .start_container(id, None)
-            .await
-            .map_err(engine_err)?;
+    /// Boots golden container `name` (`id`) to readiness, under its network
+    /// rules, and checkpoints it.
+    async fn record(&self, name: &str, id: &str) -> Result<SnapRecord> {
+        self.rt.start_policed(name, id).await?;
         // Ready: the port listens inside the container.
         let deadline =
             tokio::time::Instant::now() + self.spec.ready_timeout.min(Duration::from_secs(180));
         let exec = super::DockerExec {
-            docker: self.docker.clone(),
+            docker: self.rt.docker.clone(),
             container: id.to_string(),
         };
         loop {
@@ -1380,13 +1328,12 @@ impl GoldenJob {
         }
         tokio::time::sleep(GOLDEN_SETTLE).await;
         let i = self
+            .rt
             .docker
             .inspect_container(id, None)
             .await
             .map_err(engine_err)?;
-        Helper::new(self.docker.clone())
-            .checkpoint(id, &self.dir)
-            .await?;
+        self.rt.helper().checkpoint(id, &self.dir).await?;
         let mounts = mounts_of_binds(
             i.host_config
                 .as_ref()
@@ -1397,7 +1344,7 @@ impl GoldenJob {
         Ok(SnapRecord {
             name: format!("golden-{}", self.plan.key),
             dir: self.dir.clone(),
-            engine: self.engine.clone(),
+            engine: self.rt.endpoint.uri.clone(),
             image_id: self.plan.image_id.clone(),
             env: cfg.env.unwrap_or_default(),
             entrypoint: cfg.entrypoint,
@@ -1416,6 +1363,27 @@ impl GoldenJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_written_at_once_do_not_break_each_other() {
+        host::temp_home();
+        let rec: SnapRecord = serde_json::from_value(serde_json::json!({
+            "name": "written-at-once", "dir": "/d", "engine": "e", "image_id": "i",
+            "env": ["TOKEN=t"], "cpus": 1, "memory_mb": 512, "created": 1,
+        }))
+        .unwrap();
+        let kind = "written-at-once";
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..100 {
+                        write_record(kind, &rec).unwrap();
+                        assert_eq!(read_record(kind, &rec.name).as_ref(), Some(&rec));
+                    }
+                });
+            }
+        });
+    }
 
     /// gVisor refuses to restore into a container whose mounts differ from the
     /// checkpoint's, so a fork must be created with the source's (the repo
@@ -1516,27 +1484,94 @@ mod tests {
 
     #[test]
     fn golden_key_ignores_the_token_and_the_order() {
+        let open = EgressPolicy::default();
         let mut env: BTreeMap<String, String> = [("A".to_string(), "1".to_string())].into();
-        let k1 = golden_key("sha256:x", 2, 2048, &[3211, 80], &[3211], &env, None, "r1");
+        let k1 = golden_key(
+            "sha256:x",
+            2,
+            2048,
+            &[3211, 80],
+            &[3211],
+            &env,
+            None,
+            "r1",
+            &open,
+            None,
+        );
         env.insert("CUA_ENV_TOKEN".into(), "t".into());
-        let k2 = golden_key("sha256:x", 2, 2048, &[80, 3211], &[3211], &env, None, "r1");
+        let k2 = golden_key(
+            "sha256:x",
+            2,
+            2048,
+            &[80, 3211],
+            &[3211],
+            &env,
+            None,
+            "r1",
+            &open,
+            None,
+        );
         assert_eq!(k1, k2);
         assert_ne!(
             k1,
-            golden_key("sha256:y", 2, 2048, &[80, 3211], &[3211], &env, None, "r1")
+            golden_key(
+                "sha256:y",
+                2,
+                2048,
+                &[80, 3211],
+                &[3211],
+                &env,
+                None,
+                "r1",
+                &open,
+                None
+            )
         );
         assert_ne!(
             k1,
-            golden_key("sha256:x", 2, 4096, &[80, 3211], &[3211], &env, None, "r1")
+            golden_key(
+                "sha256:x",
+                2,
+                4096,
+                &[80, 3211],
+                &[3211],
+                &env,
+                None,
+                "r1",
+                &open,
+                None
+            )
         );
         assert_ne!(
             k1,
-            golden_key("sha256:x", 2, 2048, &[80, 3211], &[3211], &env, None, "r2")
+            golden_key(
+                "sha256:x",
+                2,
+                2048,
+                &[80, 3211],
+                &[3211],
+                &env,
+                None,
+                "r2",
+                &open,
+                None
+            )
         );
         env.insert("B".into(), "2".into());
         assert_ne!(
             k1,
-            golden_key("sha256:x", 2, 2048, &[80, 3211], &[3211], &env, None, "r1")
+            golden_key(
+                "sha256:x",
+                2,
+                2048,
+                &[80, 3211],
+                &[3211],
+                &env,
+                None,
+                "r1",
+                &open,
+                None
+            )
         );
     }
 
@@ -2451,20 +2486,22 @@ mod tests {
     }
 
     fn golden_job(docker: Docker) -> GoldenJob {
+        let endpoint = super::super::EngineEndpoint {
+            kind: super::super::EngineKind::NativeLinux,
+            uri: "test".into(),
+            source: "test".into(),
+        };
         GoldenJob {
-            docker,
-            engine: "test".into(),
+            rt: ContainerRuntime::with(docker, endpoint, Default::default()),
             dir: "/nowhere".into(),
             reference: "img:1".into(),
-            // A caller's kind label does not make it a sandbox or a build.
-            spec: StartSpec::new("box", crate::ImageSource::Existing).label(LABEL_KIND, "build"),
+            spec: StartSpec::new("box", crate::ImageSource::Existing),
             plan: GoldenPlan {
                 key: "k1".into(),
                 image_id: "sha256:img".into(),
                 ready_port: 1,
                 record: None,
             },
-            engine_cpus: 1,
         }
     }
 
@@ -2507,15 +2544,10 @@ mod tests {
             let v = inspect(name, labels(kind, &home));
             let (docker, log) = spawn_fake_docker(move |req| match req.method.as_str() {
                 "GET" => json_resp(200, v.clone()),
-                "DELETE" => (204, "application/json".into(), vec![]),
-                _ if req.target.contains("/containers/create") => {
-                    json_resp(201, serde_json::json!({ "Id": "new-id", "Warnings": [] }))
-                }
-                // The boot fails: what was created goes again.
-                _ => json_resp(500, serde_json::json!({ "message": "no" })),
+                _ => (204, "application/json".into(), vec![]),
             })
             .await;
-            assert!(golden_job(docker).run().await.is_err());
+            golden_job(docker).remove_stale(name).await.unwrap();
             let log = log.lock().unwrap();
             let changes: Vec<String> = log
                 .iter()
@@ -2525,23 +2557,7 @@ mod tests {
                     format!("{} {path}", r.method)
                 })
                 .collect();
-            assert_eq!(
-                changes,
-                [
-                    "DELETE /containers/gold-id",
-                    "POST /containers/create",
-                    "POST /containers/new-id/start",
-                    "DELETE /containers/new-id",
-                ]
-            );
-            let made = log.iter().find(|r| r.target.contains("/create")).unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&made.body).unwrap();
-            let v = inspect(name, body["Labels"].clone());
-            assert_eq!(body["Labels"][LABEL_KIND], "golden");
-            assert_eq!(
-                owned_golden_id(name, &home, &inspect_from(v)),
-                Some("gold-id")
-            );
+            assert_eq!(changes, ["DELETE /containers/gold-id"]);
         }
     }
 

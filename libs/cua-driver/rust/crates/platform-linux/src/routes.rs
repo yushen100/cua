@@ -8,7 +8,10 @@
 use crate::capture::DisplayCoverage;
 use crate::desktop::{Compositor, Desktop};
 #[cfg(target_os = "linux")]
-use cua_driver_core::{image_utils::CapturedImage, os_backend::Pointer};
+use cua_driver_core::{
+    image_utils::RgbaFrame,
+    os::{Pointer, RawCapture},
+};
 
 /// What one route made of a call.
 pub(crate) enum Outcome<T> {
@@ -41,6 +44,14 @@ impl<T> Outcome<T> {
             Self::Done(value) => Outcome::Done(f(value)),
             Self::Refused(error) => Outcome::Refused(error),
             Self::NotApplicable => Outcome::NotApplicable,
+        }
+    }
+
+    pub(crate) fn and_then<U>(self, f: impl FnOnce(T) -> anyhow::Result<U>) -> Outcome<U> {
+        match self {
+            Self::Done(value) => f(value).into(),
+            Self::NotApplicable => Outcome::NotApplicable,
+            Self::Refused(error) => Outcome::Refused(error),
         }
     }
 
@@ -291,7 +302,7 @@ fn cursor_readout_route(desktop: Desktop) -> CursorReadoutRoute {
 
 #[cfg(target_os = "linux")]
 impl Desktop {
-    pub(crate) fn capture_display(self) -> anyhow::Result<(CapturedImage, DisplayCoverage)> {
+    pub(crate) fn capture_display(self) -> anyhow::Result<(RgbaFrame, DisplayCoverage)> {
         first_route(
             "display capture",
             display_routes(self),
@@ -299,13 +310,9 @@ impl Desktop {
         )
     }
 
-    pub(crate) fn capture_window(
-        self,
-        xid: u64,
-        pid: Option<u32>,
-    ) -> anyhow::Result<CapturedImage> {
+    pub(crate) fn capture_window(self, xid: u64, pid: Option<u32>) -> anyhow::Result<RgbaFrame> {
         self.capture_window_image_with_overlay_report(xid, pid)
-            .map(|(image, _)| image)
+            .map(|(capture, _)| capture.image)
     }
 
     pub(crate) fn capture_window_image_with_overlay_report(
@@ -313,7 +320,7 @@ impl Desktop {
         xid: u64,
         pid: Option<u32>,
     ) -> anyhow::Result<(
-        CapturedImage,
+        RawCapture,
         Option<cursor_overlay::capture_exclusion::AgentOverlayCapture>,
     )> {
         first_route("window capture", window_routes(self), |route| {

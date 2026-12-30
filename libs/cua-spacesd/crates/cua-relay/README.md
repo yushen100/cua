@@ -191,8 +191,27 @@ without printing proxy credentials, relay URL queries or response bodies.
   A refusal (403, `{"error", "code"}`) names what helps: `device_revoked`,
   the key was revoked or replaced and the device needs a new one (said only
   to a caller that proved the key); `reauth_required`, a fresh sign-in;
-  `device_forbidden`, neither. Another account's device is `not_found` (404),
+  `device_denied`, someone denied its pairing request (registering again asks
+  anew); `device_forbidden`, neither. Another account's device is `not_found` (404),
   like one that does not exist.
+  **Pairing requests.** An enrolled device (a browser included) decides a
+  waiting device in two calls. `POST /v1/devices/requests/lookup`
+  (`{"code"}`) shows what asks: its name, platform, class, key fingerprint
+  (the first 16 hex digits of its `dev_` id, in fours), when it asked and
+  until when (Unix seconds), the address it asked from, whether that is the
+  caller's (for IPv6, the same /64), and the account's enrolled computers
+  (`machines`; phones and web browsers are left out). It changes nothing.
+  `POST /v1/devices/requests/decide` (`{"code", "device_id",
+  "decision": "approve" | "deny"}`) needs a sign-in made in the last ten
+  minutes from every caller (else `reauth_required`), the code and device to
+  match, and another device than the one deciding
+  (`self_approval_forbidden`). A code is decided once. An unknown, decided or
+  other account's code is `request_not_found` (404), one past its ten minutes
+  `code_expired` (404); ten of those in a minute from one account, whatever
+  its address, get that account 429 with `Retry-After`; other accounts behind
+  the same address are not affected. A denied device is left out of
+  `GET /v1/devices`. Decisions are audited as `device_approved` and
+  `device_denied`, with the deciding device, its OAuth client and address.
   During a migration grace period (`CUA_RELAY_DEVICE_GRACE_DAYS`, none by
   default), devices signed in from before keep access, flagged and audited.
 - **Audit.** Every enrollment change, device session, machine access, share
@@ -527,7 +546,7 @@ register machines: `CUA_RELAY_TOKENS`/`CUA_RELAY_TOKEN_FILE` or
 | `CUA_RELAY_HOST_DOMAIN` | unset | Host mode: `<machine-id>.<domain>` routes to that machine, and path mode (`/m/<id>/…`) refuses on the main origin (S6; see "Machine origin" below). |
 | `CUA_RELAY_ADMIN_TOKEN` | unset | Enables `GET /relay/v1/machines`. |
 | `CUA_RELAY_MAX_STREAMS` | `256` | Concurrent client streams per machine (app-level check; S7). |
-| `CUA_RELAY_MACHINE_MAX_STREAMS` | `256` | yamux's own per-machine stream cap (S7); keep `>=` the value above. |
+| `CUA_RELAY_MACHINE_MAX_STREAMS` | `256` | yamux's own per-machine stream cap (S7), the computer's heartbeats included. Clients get at most 15/16 of it (240 of 256), also when the value above is higher; one more is refused with `503`. |
 | `CUA_RELAY_MACHINE_WINDOW_BYTES` | `67108864` (64 MiB) | yamux's per-machine connection receive window (S7); must be `>=` `machine-max-streams * 256 KiB`. |
 | `CUA_RELAY_MAX_GLOBAL_STREAMS` | from the memory limit | Concurrent client streams across every machine at once: the relay-wide memory budget (S7). Unset, the relay derives it from its container's memory limit (cgroup): half the limit divided by 768 KiB, the worst case one slow-reading stream buffers, between 64 and 4096. Without a limit, 4096. `/metrics` shows it as `cua_relay_client_streams_budget`, next to `cua_relay_client_streams` and `cua_relay_client_streams_refused_total`. |
 | `CUA_RELAY_IDLE_SECS` | `90` | Seconds without a heartbeat before a machine is dropped (min 5). |
@@ -737,7 +756,7 @@ in PostHog.
 | Data | Kept |
 |---|---|
 | Machine directory (`<state>`) | Until the machine is removed or the account erased. A machine that is offline stays registered. |
-| Devices (`<state>.devices.json`) | Until removed or the account erased. A revoked device stays, as a revoked key, so it cannot enroll again. |
+| Devices (`<state>.devices.json`) | Until removed or the account erased. A revoked device stays, as a revoked key, so it cannot enroll again. The address a device asked to pair from is dropped when the request is decided, or within an hour of its code expiring. |
 | Device audit log | Last 5000 per account and at most `CUA_RELAY_AUDIT_RETENTION_DAYS` (400). |
 | Team audit log | Last 5000 per team and at most the same days. |
 | Device sessions | Until they expire (1 hour by default). |
@@ -869,6 +888,16 @@ removed: registering the same key again as a computer does not undo it.
   restricts account tokens to the listed OAuth clients (`azp`). Unset accepts
   any client of the issuer, as before. With phone support on, set it to the
   clients meant for this relay (the CLI, the apps and `cua-spaces-mobile`).
+- **Connected chats** (ChatGPT, Claude.ai, through Cua's remote gateway) are a
+  caller class of their own, off until `CUA_RELAY_OIDC_AUTHORIZED_PARTIES` lists
+  `cua-live-mcp`. That client's token, with `cua_live_client` `chatgpt` or
+  `claude`, opens `POST /m/<computer>/cua.live.v1.LiveConnector/Call` on a Cua
+  Live computer its account owns. `GET /v1/machines` lists those computers for it
+  (id, name, role, online, sharing, confirmed and the `cua.live` mark, nothing
+  else). Everything else on the relay answers it with 403. No phone,
+  computer, ticket or share opens that path. The assertion says
+  `dcls: "connector"` and `client`. It needs path mode (with a host domain,
+  `CUA_RELAY_KEEP_PATH_MODE=on`).
 - **The push key.** `CUA_PUSH_APNS_KEY_FILE` must be readable by its owner
   only (`0600` or `0400`); the relay refuses to start with a looser one and
   never logs the key.

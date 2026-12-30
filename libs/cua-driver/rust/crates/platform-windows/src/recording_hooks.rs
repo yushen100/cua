@@ -3,14 +3,13 @@
 
 //! What trajectory recording photographs and walks on Windows.
 
-use crate::os::backend::Native;
+use crate::os::Native;
 use crate::uia::snapshot::{SnapshotKind, UiaSnapshot};
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::image_utils::RgbaFrame;
 use cua_driver_core::recording::{
-    app_state_json, recorded_element, EvidenceSource, StateCaptureBudget, CAPTURE_FAILED,
-    TARGET_UNAVAILABLE,
+    app_state_json, recorded_element, ElementAddress, EvidenceSource, StateCaptureBudget,
+    CAPTURE_FAILED, TARGET_UNAVAILABLE,
 };
-use serde_json::Value;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -51,7 +50,7 @@ impl EvidenceSource for Native {
         &self,
         window_id: Option<u64>,
         pid: Option<i64>,
-    ) -> Result<CapturedImage, &'static str> {
+    ) -> Result<RgbaFrame, &'static str> {
         if window_id.is_none() && pid.is_none() {
             return crate::capture::screenshot_display_image().map_err(|_| CAPTURE_FAILED);
         }
@@ -109,15 +108,13 @@ impl EvidenceSource for Native {
 
     fn element(
         &self,
-        pid: i64,
-        args: &Value,
+        address: ElementAddress<'_>,
         capture_point: bool,
     ) -> Option<(u64, Option<(f64, f64)>)> {
-        let pid = u32::try_from(pid).ok()?;
+        let pid = u32::try_from(address.pid).ok()?;
         recorded_element(
             &self.state.snapshots,
-            pid as i32,
-            args,
+            address,
             capture_point,
             |window_id, _, element| {
                 element.rect?;

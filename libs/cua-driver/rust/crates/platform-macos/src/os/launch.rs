@@ -8,14 +8,18 @@ use crate::{
 };
 use cua_driver_core::{
     desktop_state::{desktop, spawn_blocking, UndoWatch},
-    os_backend::{is_protected_host, Launch, Launched, Refusal, RefusalCode, WindowRecord},
+    os::{is_protected_host, Launch, Launched, Refusal, RefusalCode, WindowRecord},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
+const WINDOW_WAIT_TIMEOUT: Duration = Duration::from_millis(400);
+const WINDOW_WAIT_POLL: Duration = Duration::from_millis(100);
+
 pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
+    let deadline = apps::nsworkspace::launch_deadline(Instant::now(), None);
     // Every lease and demotion below belongs to this launch: a driver
     // activation after this point is not undone.
     let watch = UndoWatch::arm();
@@ -26,16 +30,25 @@ pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
 
     // Guards activations before LaunchServices reports the pid; Finder needs one to open a folder.
     let prior = KEY_FOCUS.prior();
+    check_background_urls(
+        &request,
+        bundle_id.as_deref(),
+        prior,
+        apps::nsworkspace::running_pids_for_bundle,
+    )?;
     let finder = bundle_id
         .as_deref()
         .is_some_and(|id| request.opens_folders_in_finder(id));
+    if apps::nsworkspace::remaining_budget(deadline, Instant::now()).is_zero() {
+        return Err(failed(&anyhow::Error::new(LaunchError::Timeout)));
+    }
     let early = prior
         .filter(|_| !finder)
         .and_then(|prior| KEY_FOCUS.suppress(None, None, prior, "launch_app.pre", watch.clone()));
 
     let (pid, app, windows) = spawn_blocking(move || {
-        let pid = apps::open(app, &request)?;
-        let windows = await_windows(pid);
+        let pid = apps::open(app, &request, deadline)?;
+        let windows = await_windows(pid, deadline);
         let app = apps::list_running_apps().into_iter().find(|a| a.pid == pid);
         Ok::<_, anyhow::Error>((pid, app, windows))
     })
@@ -44,7 +57,7 @@ pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
     .map_err(|error| failed(&error))?;
 
     if let Some(prior) = prior.filter(|prior| pid != *prior && watch.is_armed()) {
-        keep_in_background(pid, prior, watch, early, slow).await;
+        keep_in_background(pid, prior, watch, early, slow, deadline).await;
     }
     let inspector = |port| format!("WebKit inspector available on port {port}.");
     let (name, bundle_id) = identity(app.as_ref(), bundle_id.as_deref(), launch.name.as_deref());
@@ -62,6 +75,31 @@ pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
             .into_iter()
             .collect(),
     })
+}
+
+fn check_background_urls(
+    request: &OpenRequest,
+    bundle_id: Option<&str>,
+    prior: Option<i32>,
+    running_pids: impl FnOnce(&str) -> HashSet<i32>,
+) -> Result<(), Refusal> {
+    let (Some(id), Some(front)) = (bundle_id, prior) else {
+        return Ok(());
+    };
+    if request.urls.is_empty()
+        || request.new_instance
+        || !(super::text::is_chromium_identity(id)
+            || id.eq_ignore_ascii_case("company.thebrowser.Browser"))
+    {
+        return Ok(());
+    }
+    let running = running_pids(id);
+    if !running.is_empty() && !running.contains(&front) {
+        return Err(Refusal::background(
+            "The browser is already running behind another app and activates itself when LaunchServices opens URLs. Navigate in its existing window, use foreground delivery, or request a new instance.",
+        ).reason("open_url_would_activate_running_browser"));
+    }
+    Ok(())
 }
 
 fn locate(launch: &Launch) -> Result<(AppLocator, Option<String>), Refusal> {
@@ -119,6 +157,11 @@ fn open_request(launch: &Launch) -> OpenRequest {
     }
 }
 
+fn background_settle_budget(deadline: Instant, now: Instant, slow: bool) -> Duration {
+    let limit = Duration::from_millis(if slow { 2500 } else { 500 });
+    apps::nsworkspace::remaining_budget(deadline, now).min(limit)
+}
+
 /// Keep the app behind `prior`, whose front it is, while it starts.
 async fn keep_in_background(
     pid: i32,
@@ -126,14 +169,18 @@ async fn keep_in_background(
     watch: UndoWatch,
     early: Option<SuppressionLease>,
     slow: bool,
+    deadline: Instant,
 ) {
     let lease = |why| KEY_FOCUS.suppress(Some(pid), None, prior, why, watch.clone());
     let in_front = || apps::frontmost_pid_fresh() == Some(pid);
     // Overlap the leases so no notification slips between them.
     let held = lease("launch_app.post");
     drop(early);
-    // Electron may raise again 700–2000 ms after an open-file event.
-    tokio::time::sleep(Duration::from_millis(if slow { 2500 } else { 500 })).await;
+    // Electron may raise again 700-2000 ms after an open-file event.
+    let settle = background_settle_budget(deadline, Instant::now(), slow);
+    if !settle.is_zero() {
+        tokio::time::sleep(settle).await;
+    }
     drop(held);
     for _ in 0..5 {
         if !watch.is_armed()
@@ -143,11 +190,16 @@ async fn keep_in_background(
             break;
         }
         apps::reactivate_app(prior);
+        let step_budget = apps::nsworkspace::remaining_budget(deadline, Instant::now())
+            .min(Duration::from_millis(200));
+        if step_budget.is_zero() {
+            break;
+        }
         // Until the front moved back; the focus change wakes the read.
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let step_deadline = tokio::time::Instant::now() + step_budget;
         loop {
             let before = desktop().snapshot();
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let left = step_deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() || !in_front() {
                 break;
             }
@@ -179,17 +231,31 @@ async fn keep_in_background(
 
 /// LaunchServices answers before WindowServer has the new windows. Those with
 /// a title come first: the others are chrome strips more often than not.
-fn await_windows(pid: i32) -> Vec<WindowRecord> {
-    let deadline = Instant::now() + Duration::from_millis(400);
-    let listed = desktop().poll(deadline, Duration::from_millis(100), || {
+fn await_windows(pid: i32, deadline: Instant) -> Vec<WindowRecord> {
+    let mut windows = await_windows_with(deadline, WINDOW_WAIT_TIMEOUT, WINDOW_WAIT_POLL, || {
         let mut found = crate::windows::listed_windows(Some(pid), false).windows;
         found.retain(|w| w.bounds.width > 1.0 && w.bounds.height > 1.0);
         crate::windows::prefer_layer0(&mut found);
         (!found.is_empty()).then_some(found)
     });
-    let mut windows = listed.unwrap_or_default();
     windows.sort_by_key(|window| window.title.trim().is_empty());
     windows.iter().map(Into::into).collect()
+}
+
+fn await_windows_with<T>(
+    deadline: Instant,
+    wait_limit: Duration,
+    poll_interval: Duration,
+    read: impl FnMut() -> Option<Vec<T>>,
+) -> Vec<T> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Vec::new();
+    }
+    let poll_deadline = apps::nsworkspace::clamped_phase_deadline(now, wait_limit, deadline);
+    desktop()
+        .poll(poll_deadline, poll_interval, read)
+        .unwrap_or_default()
 }
 
 /// The app's name and bundle id, as it says itself or as the call named it.
@@ -234,6 +300,65 @@ fn failed(error: &anyhow::Error) -> Refusal {
 mod tests {
     use super::*;
 
+    fn url_request() -> OpenRequest {
+        OpenRequest {
+            urls: vec!["https://example.com".into()],
+            arguments: Vec::new(),
+            env: HashMap::new(),
+            new_instance: false,
+        }
+    }
+
+    #[test]
+    fn opening_urls_refuses_only_running_background_chromium_browsers() {
+        let request = url_request();
+        for id in [
+            "com.google.Chrome",
+            "org.chromium.Chromium",
+            "com.microsoft.edgemac",
+            "com.brave.Browser",
+            "company.thebrowser.Browser",
+            "com.vivaldi.Vivaldi",
+        ] {
+            let check =
+                |prior, running| check_background_urls(&request, Some(id), prior, |_| running);
+            let refused = check(Some(1), HashSet::from([2])).unwrap_err();
+            let fault = refused.fault().unwrap();
+            assert_eq!(fault.code, RefusalCode::BackgroundUnavailable);
+            assert_eq!(
+                fault.reason,
+                Some("open_url_would_activate_running_browser")
+            );
+            assert!(check(Some(1), HashSet::new()).is_ok());
+            assert!(check(Some(1), HashSet::from([1])).is_ok());
+            assert!(check(None, HashSet::from([2])).is_ok());
+        }
+    }
+
+    #[test]
+    fn other_launches_do_not_probe_running_browsers() {
+        let mut request = url_request();
+        let check = |request: &OpenRequest, id| {
+            check_background_urls(request, Some(id), Some(1), |_| {
+                panic!("unexpected running app lookup")
+            })
+        };
+        for id in [
+            "com.apple.finder",
+            "com.apple.TextEdit",
+            "com.apple.Preview",
+            "com.github.Electron",
+            "com.microsoft.VSCode",
+        ] {
+            assert!(check(&request, id).is_ok());
+        }
+        request.new_instance = true;
+        assert!(check(&request, "com.google.Chrome").is_ok());
+        request.new_instance = false;
+        request.urls.clear();
+        assert!(check(&request, "com.google.Chrome").is_ok());
+    }
+
     #[test]
     fn an_app_that_does_not_say_its_name_goes_by_the_one_it_was_launched_by() {
         let named = |id, name| identity(None, id, name);
@@ -258,5 +383,73 @@ mod tests {
         let fault = refusal.fault().unwrap();
         assert_eq!(fault.reason, Some("launch_callback_timeout"));
         assert!(fault.detail.contains("Failed to launch a.b: "), "{refusal}");
+    }
+
+    #[test]
+    fn await_windows_skips_when_deadline_exhausted_and_clamps_remaining_budget() {
+        let mut calls = 0;
+        let skipped = await_windows_with(
+            Instant::now(),
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            || {
+                calls += 1;
+                Some(vec![1])
+            },
+        );
+        assert!(skipped.is_empty());
+        assert_eq!(calls, 0);
+
+        let started = Instant::now();
+        let budget = Duration::from_millis(60);
+        let clamped: Vec<u32> = await_windows_with(
+            started + budget,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            || None,
+        );
+        let elapsed = started.elapsed();
+        assert!(clamped.is_empty());
+        assert!(elapsed >= budget);
+        assert!(elapsed < Duration::from_secs(2));
+
+        let mut ready_calls = 0;
+        let found = await_windows_with(
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(2),
+            Duration::from_millis(5),
+            || {
+                ready_calls += 1;
+                (ready_calls >= 2).then_some(vec![7])
+            },
+        );
+        assert_eq!(found, vec![7]);
+        assert_eq!(ready_calls, 2);
+    }
+
+    #[test]
+    fn background_settle_budget_clamps_to_shared_deadline() {
+        let now = Instant::now();
+        let ample = now + Duration::from_secs(10);
+        assert_eq!(
+            background_settle_budget(ample, now, false),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            background_settle_budget(ample, now, true),
+            Duration::from_millis(2500)
+        );
+
+        let tight = now + Duration::from_millis(120);
+        assert_eq!(
+            background_settle_budget(tight, now, false),
+            Duration::from_millis(120)
+        );
+        assert_eq!(
+            background_settle_budget(tight, now, true),
+            Duration::from_millis(120)
+        );
+
+        assert_eq!(background_settle_budget(now, now, true), Duration::ZERO);
     }
 }

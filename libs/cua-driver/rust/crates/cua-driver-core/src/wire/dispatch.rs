@@ -4,7 +4,8 @@
 use super::*;
 use crate::{
     command::{Call, Pixels, Target},
-    driver::{Backend, Body, Command, Life, Outcome, Refusal, Session, Source},
+    driver::{Body, Command, Life, Outcome, Refusal, Session, Source},
+    os::Os,
     protocol::ToolResult,
     security_prompt::PromptInput,
     session::SessionEndReason,
@@ -21,7 +22,7 @@ pub(crate) enum HostBrowser {
 }
 
 #[async_trait::async_trait]
-impl<B: Backend> Bound for Session<B> {
+impl<B: Os> Bound for Session<B> {
     fn retain_call(&self) -> bool {
         self.retain_call()
     }
@@ -55,7 +56,7 @@ impl<B: Backend> Bound for Session<B> {
         self.dispatch_call(name, args, pixels, view, false).await
     }
 }
-impl<B: Backend> Session<B> {
+impl<B: Os> Session<B> {
     async fn dispatch_call(
         &self,
         name: &str,
@@ -101,8 +102,8 @@ impl<B: Backend> Session<B> {
 }
 /// Project a transport result before dropping the call guard. Shaping a
 /// window view publishes its revision, so it must finish before teardown.
-struct WireRequest<B: Backend>(Command<B>);
-impl<B: Backend> crate::driver::Request<B> for WireRequest<B> {
+struct WireRequest<B: Os>(Command<B>);
+impl<B: Os> crate::driver::Request<B> for WireRequest<B> {
     type Output = ToolResult;
     fn command(self) -> Command<B> {
         self.0
@@ -124,7 +125,7 @@ impl<B: Backend> crate::driver::Request<B> for WireRequest<B> {
         Ok(result)
     }
 }
-impl<B: Backend> Session<B> {
+impl<B: Os> Session<B> {
     pub(crate) fn get_def(&self, name: &str) -> Option<&ToolDef> {
         self.driver.services.get_def(name)
     }
@@ -145,6 +146,13 @@ impl<B: Backend> Session<B> {
         step: bool,
     ) -> Result<ToolResult, ToolResult> {
         let d = &self.driver.services;
+        if let Some(policy) = self
+            .exclusions
+            .as_ref()
+            .filter(|_| !matches!(name, "stop_recording" | "screen_lock"))
+        {
+            policy.verify()?;
+        }
         let def = d
             .get_def(name)
             .ok_or_else(|| ToolResult::error(format!("Unknown tool: {name}")))?;
@@ -180,10 +188,14 @@ impl<B: Backend> Session<B> {
                 "cannot target the authorization process",
             ));
         }
-        let candidate = match operation.and_then(|op| self.os.resolver_for(op)) {
-            Some(resolve) => resolve.resolve(&mut args).await?,
-            None => None,
-        };
+        if let Some(policy) = &self.exclusions {
+            let pid = args["pid"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .filter(|&id| id != 0);
+            let window = args["window_id"].as_u64().filter(|&id| id != 0);
+            policy.admit_recipient(&self.os, pid, window)?;
+        }
         let mut call = Call::decode(
             &args,
             Some(self.id()),
@@ -191,17 +203,60 @@ impl<B: Backend> Session<B> {
             PromptInput::for_mode(self.mode),
             pixels,
         );
-        self.snapshots.frames.map(
-            name,
-            &mut args,
-            self.id(),
-            &self.snapshots.captures,
-            &mut call,
-        )?;
+        // A desktop point can disambiguate the target window. Map it before
+        // hit-testing. Window points need the resolved id to select a frame.
+        let frames = &self.snapshots.frames;
+        let captures = &self.snapshots.captures;
+        if call.desktop_frame {
+            let live = match operation {
+                Some(op) => {
+                    call.desktop_input_frame(&self.os, op, frames.frame(&args, true))
+                        .await?
+                }
+                None => None,
+            };
+            frames.map(name, &mut args, live, captures, &mut call)?;
+        }
+        use crate::wire::Operation::*;
+        let candidate = match (operation, B::TARGETS) {
+            (
+                Some(
+                    op
+                    @ (Activate | Click | Hover | Drag | TypeText | PressKey | SetValue | Scroll),
+                ),
+                Some(lookups),
+            ) => {
+                lookups
+                    .resolve(
+                        &mut args,
+                        &self.snapshots.rows,
+                        matches!(op, TypeText | PressKey),
+                    )
+                    .await?
+            }
+            _ => None,
+        };
+        if !call.desktop_frame {
+            frames.map(name, &mut args, None, captures, &mut call)?;
+        }
         let decode = || {
             let body = if let Some(op) = operation {
-                Body::Native(self.os.decode(op, args.clone(), call.clone())?)
+                Body::Native(super::decode(
+                    &self.os,
+                    op,
+                    args.clone(),
+                    call.clone(),
+                    &self.snapshots.frames,
+                )?)
             } else if d.host.contains_key(name) {
+                if matches!(name, "get_window_state" | "get_desktop_state")
+                    && args.get("capture_filter").is_some()
+                {
+                    return Err(crate::CaptureFilter::unavailable(
+                        "The registered handler cannot enforce a capture filter",
+                    )
+                    .into());
+                }
                 let browser = match name {
                     "browser_prepare"
                         if args.pointer("/strategy/kind").and_then(Value::as_str)
@@ -217,6 +272,8 @@ impl<B: Backend> Session<B> {
                 Body::Host(call.clone(), browser)
             } else {
                 match name {
+                    "active_context" => Body::ActiveContext,
+                    "screen_lock" => Body::ScreenLock(parse_typed_projection(name, &args)?),
                     "clipboard_read" => Body::Read(parse_typed_projection(name, &args)?),
                     "clipboard_write" => Body::Write(parse_typed_projection(name, &args)?),
                     "get_config" | "set_config" => Body::Config(name == "get_config"),
@@ -331,7 +388,7 @@ pub(crate) fn encode<S: crate::observations::SnapshotPayload>(
         Outcome::Batch(batch) => batch.render(),
         Outcome::Activated(done) => activation(done),
         Outcome::Windows(windows) => window_list(windows),
-        Outcome::Extra(count, answer) => crate::engine::extra::answer(count, answer),
+        Outcome::Extra(count, answer) => crate::wire::extra::answer(count, answer),
         Outcome::Frame(message, record) => ToolResult::text(message).with_action_record(*record),
         Outcome::Display(d) => display(d),
         Outcome::Pointer(p) => pointer(p),
@@ -354,7 +411,10 @@ pub(crate) fn encode<S: crate::observations::SnapshotPayload>(
 mod tests {
     use super::*;
     use crate::{
-        action_record::RequestedDelivery, lanes, os_backend::Operation, screen_lock::LockScope,
+        action_record::RequestedDelivery,
+        lanes,
+        screen_lock::{admit, LockScope, LockState},
+        wire::Operation,
     };
     use serde_json::json;
     use std::sync::{Arc, Mutex};
@@ -401,6 +461,59 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn read_only_state_tools_probe_lock_with_capture_scope() {
+        let mut wire = Wire::new();
+        wire.mode = crate::restrictions::PermissionMode::Standard;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_probe = Arc::clone(&seen);
+        wire.lock_probe = Some(Arc::new(move |&scope| {
+            seen_probe.lock().unwrap().push(scope);
+            admit(scope, &LockState::Unknown("probe stalled".into()), None)
+                .map_err(crate::os::Refusal::from)
+        }));
+        for op in [
+            Operation::Window,
+            Operation::Desktop,
+            Operation::WindowReport,
+            Operation::Scroll,
+        ] {
+            wire.register_handler(
+                op.definition(cua_driver_contract::Platform::Macos),
+                |_| async { ToolResult::text("ok") },
+            );
+        }
+
+        for (name, args) in [
+            ("get_window_state", json!({"pid": 42, "window_id": 7})),
+            ("get_desktop_state", json!({})),
+            ("debug_window_info", json!({"pid": 42})),
+        ] {
+            let result = wire.invoke(name, args).await;
+            assert_ne!(result.is_error, Some(true), "{name}: {result:?}");
+        }
+        let scroll = wire
+            .invoke(
+                "scroll",
+                json!({"pid": 42, "window_id": 7, "direction": "down"}),
+            )
+            .await;
+        assert_eq!(scroll.is_error, Some(true));
+        let structured = scroll.structured_content.unwrap();
+        assert_eq!(structured["code"], "foreground_unavailable");
+        assert_ne!(structured["code"], "screen_locked");
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                LockScope::Capture,
+                LockScope::Capture,
+                LockScope::Capture,
+                LockScope::TargetBoundInput,
+            ]
+        );
+    }
+
     #[test]
     fn only_exact_background_windows_can_use_an_independent_lane() {
         let args = json!({"pid":42, "window_id":7, "drags":[{"window_id":12}]});
@@ -408,8 +521,12 @@ mod tests {
         assert!(target.addresses_window(7) && target.addresses_window(12));
         assert!(!target.addresses_window(9));
         assert_eq!(
-            lanes::Lane::for_text_input("type_text", target.pid),
-            Some(lanes::Lane::Pid(42))
+            lanes::Lane::for_text_input("type_text", target.pid, target.window_id),
+            Some(lanes::Lane::Pid(42, 7))
+        );
+        assert_eq!(
+            lanes::Lane::for_text_input("type_text", target.pid, None),
+            Some(lanes::Lane::Pid(42, 0))
         );
         assert!(!lanes::requires_desktop_coordination("drag", &target, true));
         assert!(lanes::requires_desktop_coordination("drag", &target, false));

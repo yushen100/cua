@@ -10,7 +10,7 @@ use crate::{
 use clap::{Args, Subcommand};
 use cua_sandbox_core::placement::{Kind, On, Runtime};
 use cua_sdk::{Cua, CuaError, ReadinessProbe, SandboxCreateOptions, SandboxInfo};
-use std::{io::Write, path::PathBuf, sync::Arc};
+use std::{future::Future, io::Write, path::PathBuf, pin::Pin, sync::Arc};
 
 mod bake;
 mod port_forward;
@@ -378,16 +378,16 @@ impl LaunchArgs {
             return Err(CuaError::InvalidArgument("specify IMAGE".into()));
         }
         let on = if self.local {
-            eprintln!("warning: `--local` is deprecated; use `--on local`");
+            crate::errln!("warning: `--local` is deprecated; use `--on local`");
             Some(On::Local)
         } else {
             self.on
         };
         if self.region.is_some() {
-            eprintln!("note: --region is ignored");
+            crate::errln!("note: --region is ignored");
         }
         let kind = if self.vm {
-            eprintln!("warning: `--vm` is deprecated; use `--kind vm`");
+            crate::errln!("warning: `--vm` is deprecated; use `--kind vm`");
             Some(Kind::Vm)
         } else {
             self.kind
@@ -1578,7 +1578,7 @@ fn parse_overlay(s: &str) -> Result<cua_sdk::Overlay, String> {
 /// Prints what overlays did (stderr) and returns them as JSON.
 fn report_overlays(results: &[cua_sdk::OverlayResult]) -> serde_json::Value {
     for r in results {
-        eprintln!(
+        crate::errln!(
             "overlay {} -> {} sha256:{}{}",
             r.name,
             r.target,
@@ -1729,7 +1729,7 @@ fn windows_build_note(
                     }
                 }
             };
-            eprintln!(
+            crate::errln!(
                 "note: {} is built on this computer the first time, {source}: about 20 to 40 minutes with hardware acceleration, then every create is fast.{licence}",
                 version.name
             );
@@ -1997,9 +1997,9 @@ fn kept_message(i: &SandboxInfo) -> String {
 /// `--wait desktop`, `--browser`): deletes the sandbox unless `keep`, and returns `e`.
 async fn failed_after_create(sb: &Arc<cua_sdk::Sandbox>, keep: bool, e: CuaError) -> CuaError {
     if keep {
-        eprintln!("{}", util::hint(&kept_message(&sb.info())));
+        crate::errln!("{}", util::hint(&kept_message(&sb.info())));
     } else if let Err(d) = sb.delete().await {
-        eprintln!(
+        crate::errln!(
             "{}",
             util::hint(&format!(
                 "warning: could not delete sandbox {} after the failure: {d} (delete it with `cua sb rm {} --force`)",
@@ -2122,7 +2122,7 @@ async fn create(
     o.memory_mb = a.memory.as_deref().map(parse_memory).transpose()?;
     o.network = a.network.clone();
     if a.disk.is_some() {
-        eprintln!("note: --disk is ignored (the image decides the disk size)");
+        crate::errln!("note: --disk is ignored (the image decides the disk size)");
     }
     for (name, port) in &a.ports {
         match name {
@@ -2194,7 +2194,7 @@ async fn create(
             r = &mut create => r,
             _ = tokio::signal::ctrl_c() => {
                 // Ctrl-C: stop the create and delete what it made.
-                eprintln!("\nCancelling...");
+                crate::errln!("\nCancelling...");
                 let what = match &requested_name {
                     Some(n) => cua.sandboxes().cancel_create(n.clone()).await?,
                     None => None,
@@ -2216,7 +2216,7 @@ async fn create(
         && let Some(n) = &requested_name
         && let Ok(info) = cua.sandboxes().get(n.clone()).await
     {
-        eprintln!("{}", util::hint(&kept_message(&info)));
+        crate::errln!("{}", util::hint(&kept_message(&info)));
     }
     let sb = created.map_err(|e| in_a_space(on_backend(e, &label)))?;
     let i = sb.info();
@@ -2299,9 +2299,9 @@ async fn create(
         None
     };
     if !a.install.is_empty() {
-        eprintln!("installing {} ...", a.install.join(", "));
+        crate::errln!("installing {} ...", a.install.join(", "));
         for p in sb.agents().await?.ensure(a.install.clone()).await? {
-            eprintln!("  {p}");
+            crate::errln!("  {p}");
         }
     }
     if compat {
@@ -2358,53 +2358,73 @@ async fn create(
     }
     if a.view {
         let link = viewer_link(cua, &i.id, None, false, None).await?;
-        eprintln!("Viewer: {}", link.url);
+        crate::errln!("Viewer: {}", link.url);
         util::open_browser(&link.url);
     }
     Ok(0)
 }
 
+/// The future of one subcommand.
+type CommandFuture<'a> = Pin<Box<dyn Future<Output = Result<i32, CuaError>> + 'a>>;
+
+/// Builds a subcommand's future on the heap, in a frame that is gone before
+/// the future is first polled. An unoptimized `async fn` gives every `.await`
+/// its own stack slots, so awaiting each subcommand from one function takes
+/// the sum of all of them (almost 2 MiB) whichever one runs.
+#[inline(never)]
+fn boxed<'a, F>(command: impl FnOnce() -> F) -> CommandFuture<'a>
+where
+    F: Future<Output = Result<i32, CuaError>> + 'a,
+{
+    Box::pin(command())
+}
+
 /// Runs a sandbox subcommand.
-pub async fn run(
-    cua: &Arc<Cua>,
+pub fn run<'a>(
+    cua: &'a Arc<Cua>,
     cmd: SandboxCmd,
     json_global: bool,
-    out: &mut dyn Write,
-) -> Result<i32, CuaError> {
+    out: &'a mut dyn Write,
+) -> CommandFuture<'a> {
     let sbx = cua.sandboxes();
     match cmd {
-        SandboxCmd::Create(a) => return create(cua, *a, false, json_global, out).await,
+        SandboxCmd::Create(a) => boxed(move || create(cua, *a, false, json_global, out)),
         SandboxCmd::Launch(a) => {
-            return create(cua, a.into_create()?, true, json_global, out).await;
+            boxed(
+                move || async move { create(cua, a.into_create()?, true, json_global, out).await },
+            )
         }
-        SandboxCmd::Connect { name, at } => {
+        SandboxCmd::Connect { name, at } => boxed(move || async move {
             let i = sbx.connect(at.apply(&name)?).await?.info();
             print(out, info_json(&i), json_global, || {
                 format!("{} ({}, {})", i.name, i.location, status_of(&i))
             });
-        }
+            Ok(0)
+        }),
         SandboxCmd::Ls {
             local,
             cloud,
             all,
             no_size,
-        } => {
+        } => boxed(move || async move {
             if cloud {
                 return Err(util::cloud_ended());
             }
             let _ = all; // deprecated no-op: everything is the default
-            return ls(cua, local, !no_size, json_global, out).await;
-        }
+            ls(cua, local, !no_size, json_global, out).await
+        }),
         // Extended a Cua Cloud sandbox's lease: Cua Cloud has ended.
-        SandboxCmd::KeepAlive(_) => return Err(util::cloud_ended()),
-        SandboxCmd::Cp { src, dst, at } => return cp(cua, &src, &dst, at, json_global, out).await,
+        SandboxCmd::KeepAlive(_) => boxed(|| async { Err(util::cloud_ended()) }),
+        SandboxCmd::Cp { src, dst, at } => {
+            boxed(move || async move { cp(cua, &src, &dst, at, json_global, out).await })
+        }
         SandboxCmd::Url {
             name,
             service,
             at,
             public,
             ttl,
-        } => {
+        } => boxed(move || async move {
             let name = at.apply(&name)?;
             let sb = sbx.connect(name.clone()).await?;
             if public {
@@ -2430,29 +2450,28 @@ pub async fn run(
                     || url.clone(),
                 );
             }
-        }
+            Ok(0)
+        }),
         SandboxCmd::Logs {
             name,
             at,
             tail,
             source,
-        } => {
-            return logs(cua, &at.apply(&name)?, tail, &source, out).await;
-        }
+        } => boxed(move || async move { logs(cua, &at.apply(&name)?, tail, &source, out).await }),
         SandboxCmd::PortForward {
             name,
             at,
             spec,
             no_wait,
-        } => {
+        } => boxed(move || async move {
             let name = at.apply(&name)?;
-            return port_forward(cua, None, &name, &spec, no_wait, json_global, out).await;
-        }
+            port_forward(cua, None, &name, &spec, no_wait, json_global, out).await
+        }),
         SandboxCmd::Info {
             name,
             at,
             connection,
-        } => {
+        } => boxed(move || async move {
             let name = at.apply(&name)?;
             let json = json_global;
             match sbx.get(name.clone()).await {
@@ -2507,29 +2526,33 @@ pub async fn run(
                 }
                 Err(e) => return Err(e),
             }
-        }
-        SandboxCmd::Suspend { name, at } => {
+            Ok(0)
+        }),
+        SandboxCmd::Suspend { name, at } => boxed(move || async move {
             let name = at.apply(&name)?;
             lifecycle(cua, &name, "suspend").await?;
             line(out, format!("Sandbox '{name}' is suspending."));
-        }
-        SandboxCmd::Resume { name, at } => {
+            Ok(0)
+        }),
+        SandboxCmd::Resume { name, at } => boxed(move || async move {
             let name = at.apply(&name)?;
             lifecycle(cua, &name, "resume").await?;
             line(out, format!("Sandbox '{name}' is resuming."));
-        }
-        SandboxCmd::Restart { name, at } => {
+            Ok(0)
+        }),
+        SandboxCmd::Restart { name, at } => boxed(move || async move {
             let name = at.apply(&name)?;
             lifecycle(cua, &name, "restart").await?;
             line(out, format!("Sandbox '{name}' is restarting."));
-        }
+            Ok(0)
+        }),
         SandboxCmd::Checkpoint {
             name,
             checkpoint,
             pin,
             at,
             json,
-        } => {
+        } => boxed(move || async move {
             let name = at.apply(&name)?;
             let started = std::time::Instant::now();
             let c = sbx.checkpoint(name.clone(), checkpoint, pin).await?;
@@ -2555,9 +2578,10 @@ pub async fn run(
                     )
                 },
             );
-        }
-        SandboxCmd::Bake(a) => return bake::bake(cua, *a, json_global, out).await,
-        SandboxCmd::Fork { source, name, json } => {
+            Ok(0)
+        }),
+        SandboxCmd::Bake(a) => boxed(move || bake::bake(cua, *a, json_global, out)),
+        SandboxCmd::Fork { source, name, json } => boxed(move || async move {
             let started = std::time::Instant::now();
             let sb = sbx.fork(source.clone(), name).await?;
             let secs = started.elapsed().as_secs_f64();
@@ -2579,7 +2603,8 @@ pub async fn run(
                     )
                 },
             );
-        }
+            Ok(0)
+        }),
         SandboxCmd::ForkMany {
             source,
             count,
@@ -2595,7 +2620,7 @@ pub async fn run(
             cpus,
             memory_mb,
             json,
-        } => {
+        } => boxed(move || async move {
             let fallback = fallback_options(fallback_dir, fallback_s3, fallback_region);
             let opts = cua_sdk::ForkManyOptions {
                 on,
@@ -2738,13 +2763,14 @@ pub async fn run(
             if failed > 0 {
                 return Err(CuaError::Internal(format!("{failed} fork(s) failed")));
             }
-        }
+            Ok(0)
+        }),
         SandboxCmd::Publish {
             name,
             dir,
             s3,
             region,
-        } => {
+        } => boxed(move || async move {
             let fb = fallback_options(dir, s3, region)
                 .ok_or_else(|| CuaError::InvalidArgument("pass --dir or --s3".into()))?;
             let bytes = sbx.publish_checkpoint(name.clone(), fb).await?;
@@ -2754,132 +2780,139 @@ pub async fn run(
                 json_global,
                 || format!("Published '{name}' ({} MiB uploaded).", bytes >> 20),
             );
-        }
-        SandboxCmd::Pool(cmd) => match cmd {
-            PoolCmd::Create {
-                image,
-                name,
-                min,
-                max,
-                idle,
-                on,
-                kind,
-                runtime,
-                cpu,
-                memory,
-                env,
-                json,
-            } => {
-                let (resolved, os) = resolve_image_os(&image, None)?;
-                let options = cua_sdk::PoolCreateOptions {
+            Ok(0)
+        }),
+        SandboxCmd::Pool(cmd) => boxed(move || async move {
+            match cmd {
+                PoolCmd::Create {
+                    image,
                     name,
-                    on: on.map(|o| o.to_string()),
-                    kind: kind.map(|k| k.to_string()),
-                    runtime: runtime.map(|r| r.to_string()),
-                    os,
-                    cpus: cpu,
-                    memory_mb: memory.as_deref().map(parse_memory).transpose()?,
-                    env: env.into_iter().collect(),
                     min,
                     max,
-                    idle_ms: idle.map(|s| u64::from(s) * 1000),
-                    ..Default::default()
-                };
-                let p = sbx.create_pool(resolved, options).await?;
-                if json || json_global {
-                    line(
-                        out,
-                        serde_json::to_string(&pool_json(&p)).unwrap_or_default(),
-                    );
-                } else {
-                    line(out, format!("Pool '{}': {}", p.name, pool_line(&p)));
-                }
-            }
-            PoolCmd::Rm { name } => {
-                if sbx.delete_pool(name.clone()).await? {
-                    line(out, format!("Pool '{name}' deleted."));
-                } else {
-                    return Err(CuaError::NotFound(format!("no pool named '{name}'")));
-                }
-            }
-            PoolCmd::Ls { json } => {
-                let list = sbx.list_pools().await?;
-                if json || json_global {
-                    let v: Vec<_> = list.iter().map(pool_json).collect();
-                    line(out, serde_json::to_string(&v).unwrap_or_default());
-                } else if list.is_empty() {
-                    line(out, "No pools.");
-                } else {
-                    for p in list {
-                        line(out, format!("{}  {}", p.name, pool_line(&p)));
-                    }
-                }
-            }
-        },
-        SandboxCmd::Checkpoints { action, json } => match action {
-            Some(CheckpointsAction::Rm { name }) => {
-                sbx.delete_checkpoint(name.clone()).await?;
-                line(out, format!("Checkpoint '{name}' deleted."));
-            }
-            Some(a @ (CheckpointsAction::Pin { .. } | CheckpointsAction::Unpin { .. })) => {
-                let (name, pinned) = match a {
-                    CheckpointsAction::Pin { name } => (name, true),
-                    CheckpointsAction::Unpin { name } => (name, false),
-                    _ => unreachable!("matched above"),
-                };
-                let c = sbx.pin_checkpoint(name.clone(), pinned).await?;
-                print(
-                    out,
-                    serde_json::to_value(&c).unwrap_or_default(),
-                    json || json_global,
-                    || {
-                        format!(
-                            "Checkpoint '{name}' {}.",
-                            if c.pinned { "pinned" } else { "unpinned" }
-                        )
-                    },
-                );
-            }
-            Some(CheckpointsAction::Prune) => {
-                let deleted = sbx.prune_checkpoints().await?;
-                print(
-                    out,
-                    serde_json::json!({ "deleted": deleted }),
-                    json || json_global,
-                    || match deleted.len() {
-                        0 => "No unpinned checkpoints to delete.".to_string(),
-                        n => format!(
-                            "Deleted {n} checkpoint{}: {}.",
-                            if n == 1 { "" } else { "s" },
-                            deleted.join(", ")
-                        ),
-                    },
-                );
-            }
-            None => {
-                let list = sbx.checkpoints().await?;
-                if json || json_global {
-                    line(out, serde_json::to_string(&list).unwrap_or_default());
-                } else if list.is_empty() {
-                    line(out, "No checkpoints.");
-                } else {
-                    for c in list {
+                    idle,
+                    on,
+                    kind,
+                    runtime,
+                    cpu,
+                    memory,
+                    env,
+                    json,
+                } => {
+                    let (resolved, os) = resolve_image_os(&image, None)?;
+                    let options = cua_sdk::PoolCreateOptions {
+                        name,
+                        on: on.map(|o| o.to_string()),
+                        kind: kind.map(|k| k.to_string()),
+                        runtime: runtime.map(|r| r.to_string()),
+                        os,
+                        cpus: cpu,
+                        memory_mb: memory.as_deref().map(parse_memory).transpose()?,
+                        env: env.into_iter().collect(),
+                        min,
+                        max,
+                        idle_ms: idle.map(|s| u64::from(s) * 1000),
+                        ..Default::default()
+                    };
+                    let p = sbx.create_pool(resolved, options).await?;
+                    if json || json_global {
                         line(
                             out,
-                            format!(
-                                "{}  from {}  ({}, {}){}",
-                                c.name,
-                                c.source,
-                                c.runtime_type,
-                                c.created_at,
-                                checkpoint_notes(&c)
-                            ),
+                            serde_json::to_string(&pool_json(&p)).unwrap_or_default(),
                         );
+                    } else {
+                        line(out, format!("Pool '{}': {}", p.name, pool_line(&p)));
+                    }
+                }
+                PoolCmd::Rm { name } => {
+                    if sbx.delete_pool(name.clone()).await? {
+                        line(out, format!("Pool '{name}' deleted."));
+                    } else {
+                        return Err(CuaError::NotFound(format!("no pool named '{name}'")));
+                    }
+                }
+                PoolCmd::Ls { json } => {
+                    let list = sbx.list_pools().await?;
+                    if json || json_global {
+                        let v: Vec<_> = list.iter().map(pool_json).collect();
+                        line(out, serde_json::to_string(&v).unwrap_or_default());
+                    } else if list.is_empty() {
+                        line(out, "No pools.");
+                    } else {
+                        for p in list {
+                            line(out, format!("{}  {}", p.name, pool_line(&p)));
+                        }
                     }
                 }
             }
-        },
-        SandboxCmd::Rm { name, force, at } => {
+            Ok(0)
+        }),
+        SandboxCmd::Checkpoints { action, json } => boxed(move || async move {
+            match action {
+                Some(CheckpointsAction::Rm { name }) => {
+                    sbx.delete_checkpoint(name.clone()).await?;
+                    line(out, format!("Checkpoint '{name}' deleted."));
+                }
+                Some(a @ (CheckpointsAction::Pin { .. } | CheckpointsAction::Unpin { .. })) => {
+                    let (name, pinned) = match a {
+                        CheckpointsAction::Pin { name } => (name, true),
+                        CheckpointsAction::Unpin { name } => (name, false),
+                        _ => unreachable!("matched above"),
+                    };
+                    let c = sbx.pin_checkpoint(name.clone(), pinned).await?;
+                    print(
+                        out,
+                        serde_json::to_value(&c).unwrap_or_default(),
+                        json || json_global,
+                        || {
+                            format!(
+                                "Checkpoint '{name}' {}.",
+                                if c.pinned { "pinned" } else { "unpinned" }
+                            )
+                        },
+                    );
+                }
+                Some(CheckpointsAction::Prune) => {
+                    let deleted = sbx.prune_checkpoints().await?;
+                    print(
+                        out,
+                        serde_json::json!({ "deleted": deleted }),
+                        json || json_global,
+                        || match deleted.len() {
+                            0 => "No unpinned checkpoints to delete.".to_string(),
+                            n => format!(
+                                "Deleted {n} checkpoint{}: {}.",
+                                if n == 1 { "" } else { "s" },
+                                deleted.join(", ")
+                            ),
+                        },
+                    );
+                }
+                None => {
+                    let list = sbx.checkpoints().await?;
+                    if json || json_global {
+                        line(out, serde_json::to_string(&list).unwrap_or_default());
+                    } else if list.is_empty() {
+                        line(out, "No checkpoints.");
+                    } else {
+                        for c in list {
+                            line(
+                                out,
+                                format!(
+                                    "{}  from {}  ({}, {}){}",
+                                    c.name,
+                                    c.source,
+                                    c.runtime_type,
+                                    c.created_at,
+                                    checkpoint_notes(&c)
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(0)
+        }),
+        SandboxCmd::Rm { name, force, at } => boxed(move || async move {
             let name = at.apply(&name)?;
             use std::io::IsTerminal as _;
             match confirm_delete(force, std::io::stdin().is_terminal(), || {
@@ -2921,13 +2954,14 @@ pub async fn run(
                     }
                 },
             );
-        }
+            Ok(0)
+        }),
         SandboxCmd::Overlay {
             name,
             overlays,
             at,
             timeout,
-        } => {
+        } => boxed(move || async move {
             let sb = sandbox_with_token(cua, &at.apply(&name)?).await?;
             let results = sb
                 .overlay(overlays, Some(timeout.saturating_mul(1000)))
@@ -2943,16 +2977,16 @@ pub async fn run(
                     line(out, format!("{}=sha256:{}", r.name, r.sha256));
                 }
             }
-            return Ok(0);
-        }
-        SandboxCmd::Run(a) => return crate::runs::run(*a, json_global, out).await,
-        SandboxCmd::Runs(a) => return crate::runs::runs(a, json_global, out).await,
+            Ok(0)
+        }),
+        SandboxCmd::Run(a) => boxed(move || crate::runs::run(*a, json_global, out)),
+        SandboxCmd::Runs(a) => boxed(move || crate::runs::runs(a, json_global, out)),
         SandboxCmd::Exec {
             flags,
             name,
             command,
             at,
-        } => {
+        } => boxed(move || async move {
             let name = at.apply(&name)?;
             let env = match env_of(cua, &name).await {
                 Err(CuaError::SpacesdNotAvailable(m)) => match agentless(cua, &name).await? {
@@ -2991,10 +3025,12 @@ pub async fn run(
             if o.exit.timed_out {
                 // Said, not silent: the output so far is printed below.
                 let secs = flags.timeout.unwrap_or(120);
-                eprintln!("cua: the command ran out of time after {secs}s (--timeout 0: no limit)");
+                crate::errln!(
+                    "cua: the command ran out of time after {secs}s (--timeout 0: no limit)"
+                );
                 code = 124;
             } else if let Some((c, why)) = shell::failure(&o.exit) {
-                eprintln!("cua: {why}");
+                crate::errln!("cua: {why}");
                 code = c;
             }
             if json_global {
@@ -3011,15 +3047,15 @@ pub async fn run(
                 out.write_all(&o.stdout).ok();
                 std::io::stderr().write_all(&o.stderr).ok();
             }
-            return Ok(code);
-        }
+            Ok(code)
+        }),
         SandboxCmd::Shell {
             name,
             command,
             cols,
             rows,
             at,
-        } => {
+        } => boxed(move || async move {
             let name = at.apply(&name)?;
             let env = env_of(cua, &name).await?;
             if !command.is_empty() && !util::interactive() {
@@ -3031,9 +3067,9 @@ pub async fn run(
             } else {
                 Some(guest_argv(&env, &name, exec_line(&command)).await)
             };
-            return shell::interactive(&env, cmd, cols, rows).await;
-        }
-        SandboxCmd::Screenshot { name, at, output } => {
+            shell::interactive(&env, cmd, cols, rows).await
+        }),
+        SandboxCmd::Screenshot { name, at, output } => boxed(move || async move {
             let name = at.apply(&name)?;
             let (s, via) = match env_of(cua, &name).await {
                 Ok(env) => (env.screenshot(None).await?, None),
@@ -3057,34 +3093,35 @@ pub async fn run(
                     if via.is_some() { " via VNC" } else { "" }
                 )
             });
-        }
+            Ok(0)
+        }),
         SandboxCmd::Mcp {
             name,
             service,
             at,
             path,
             action,
-        } => {
+        } => boxed(move || async move {
             let name = at.apply(&name)?;
-            return mcp(cua, &name, &service, &path, action, json_global, out).await;
-        }
-        SandboxCmd::View(v) => return view(cua, v, json_global, out).await,
-        SandboxCmd::Vnc(v) => {
-            eprintln!(
+            mcp(cua, &name, &service, &path, action, json_global, out).await
+        }),
+        SandboxCmd::View(v) => boxed(move || view(cua, v, json_global, out)),
+        SandboxCmd::Vnc(v) => boxed(move || async move {
+            crate::errln!(
                 "{}",
                 util::hint(
                     "warning: `cua sb vnc` is deprecated; use `cua sb view` (the HTML5 viewer)."
                 )
             );
-            return view(cua, v, json_global, out).await;
-        }
-        SandboxCmd::StreamProbe { args, at } => {
+            view(cua, v, json_global, out).await
+        }),
+        SandboxCmd::StreamProbe { args, at } => boxed(move || async move {
             let env = env_of(cua, &at.apply(&args.name)?).await?;
             let report = crate::stream_probe::run(env, &args).await?;
             line(out, report.to_string());
-        }
+            Ok(0)
+        }),
     }
-    Ok(0)
 }
 
 // ------------------------------------------------------ direct env tokens
@@ -3128,6 +3165,9 @@ pub(crate) fn relay_space_id(name: &str) -> Option<String> {
     let r = cua_sandbox_core::refs::SandboxRef::parse(name).ok()?;
     matches!(r, cua_sandbox_core::refs::SandboxRef::Relay { .. }).then(|| r.to_string())
 }
+
+/// The most `cua sb logs` reads of a serial log, from its end.
+const SERIAL_TAIL_MAX: u64 = 16 << 20;
 
 /// How long a command waits for a relay Space that was just started.
 const RELAY_START_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -3660,13 +3700,13 @@ async fn logs(
     };
     if use_console {
         if let Some(path) = serial {
-            let text = std::fs::read_to_string(&path)
+            // The guest writes it: any bytes, and as many as it likes.
+            let mut text = util::tail_file(path.as_ref(), tail as usize, SERIAL_TAIL_MAX)
                 .map_err(|e| CuaError::NotFound(format!("serial log {path}: {e}")))?;
-            let lines: Vec<&str> = text.lines().collect();
-            let start = lines.len().saturating_sub(tail as usize);
-            for l in &lines[start..] {
-                line(out, *l);
+            if text.last().is_some_and(|b| *b != b'\n') {
+                text.push(b'\n');
             }
+            util::write_log(out, &text);
             return Ok(0);
         }
         if let Some(id) = container {
@@ -3684,7 +3724,7 @@ async fn logs(
             }
             for uri in &engines {
                 if let Ok(Some(text)) = cua_vmm::container::console_log(uri, &id, tail).await {
-                    out.write_all(text.as_bytes()).ok();
+                    util::write_log(out, text.as_bytes());
                     return Ok(0);
                 }
             }
@@ -3693,8 +3733,8 @@ async fn logs(
                 .output()
                 .await
                 .map_err(|e| CuaError::HostCapabilityMissing(format!("docker logs: {e}")))?;
-            out.write_all(&o.stdout).ok();
-            out.write_all(&o.stderr).ok();
+            util::write_log(out, &o.stdout);
+            util::write_log(out, &o.stderr);
             return Ok(o.status.code().unwrap_or(1));
         }
         return Err(CuaError::Unsupported(format!(
@@ -3708,7 +3748,7 @@ async fn logs(
          || tail -n {n} /var/log/messages 2>/dev/null || dmesg 2>/dev/null | tail -n {n}"
     );
     let o = env.sh(script, Some(60_000)).await?;
-    out.write_all(&o.stdout).ok();
+    util::write_log(out, &o.stdout);
     Ok(0)
 }
 
@@ -3761,7 +3801,7 @@ pub async fn view(
         util::open_browser(&url);
     }
     if let Some(f) = forward {
-        eprintln!("Forwarding to {name}; press Ctrl-C to stop.");
+        crate::errln!("Forwarding to {name}; press Ctrl-C to stop.");
         let _ = tokio::signal::ctrl_c().await;
         let _ = f.close().await;
     }
@@ -3794,7 +3834,7 @@ async fn exec_agentless(
 ) -> Result<i32, CuaError> {
     use std::io::IsTerminal;
     if !json && std::io::stderr().is_terminal() {
-        eprintln!("{name}: no cua-spacesd; running via SSH (lume ssh)");
+        crate::errln!("{name}: no cua-spacesd; running via SSH (lume ssh)");
     }
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let run = sb.guest_sh_streaming(script.to_string(), Some(120_000), tx);
@@ -3804,18 +3844,19 @@ async fn exec_agentless(
             match c {
                 cua_sandbox_core::GuestOutput::Stdout(b) if json => stdout.extend(b),
                 cua_sandbox_core::GuestOutput::Stderr(b) if json => stderr.extend(b),
-                cua_sandbox_core::GuestOutput::Stdout(b) => {
-                    out.write_all(&b).ok();
-                    out.flush().ok();
-                }
+                cua_sandbox_core::GuestOutput::Stdout(b) => shell::write_through(out, &b)?,
                 cua_sandbox_core::GuestOutput::Stderr(b) => {
-                    std::io::stderr().write_all(&b).ok();
+                    shell::write_through(&mut std::io::stderr(), &b)?;
                 }
             }
         }
+        Ok(())
     };
-    let (code, ()) = tokio::join!(run, forward);
-    let code = i32::try_from(code?).unwrap_or(1);
+    // Output that cannot be written ends the command: dropping `run` does.
+    let code = match tokio::try_join!(async { Ok(run.await) }, forward) {
+        Ok((code, ())) => i32::try_from(code?).unwrap_or(1),
+        Err(e) => return shell::output_failed(e),
+    };
     if json {
         line(
             out,
@@ -3847,7 +3888,9 @@ async fn view_agentless(
         )));
     }
     if v.files.is_some() || v.ttl.is_some() {
-        eprintln!("warning: --files and --ttl apply to the cua-spacesd viewer; ignored over VNC");
+        crate::errln!(
+            "warning: --files and --ttl apply to the cua-spacesd viewer; ignored over VNC"
+        );
     }
     let display = sb.guest_display().await?;
     // Only the masked URL: the password never reaches the output.

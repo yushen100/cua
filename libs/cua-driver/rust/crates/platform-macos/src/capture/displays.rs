@@ -4,11 +4,15 @@
 //! Which display a window is on, and what that makes of its pixels.
 
 use super::pixels::MAX_DIM;
-use crate::windows::{WindowBounds, WindowDescription};
-use core_graphics::display::{CGDisplay, CGMainDisplayID};
+use crate::{
+    event_cache::{jittered_observer_ttl, Bounded, KeyedSingleFlight},
+    windows::{WindowBounds, WindowDescription},
+};
+use core_graphics::display::{CGDirectDisplayID, CGDisplay, CGMainDisplayID};
+use cua_driver_core::os::{Monitor, Refusal};
 use std::{
     cmp::Reverse,
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -16,8 +20,9 @@ use std::{
 /// a `CFRunLoop` or cannot register `CGDisplayRegisterReconfigurationCallback`.
 const ACTIVE_DISPLAY_CACHE_TTL: Duration = Duration::from_secs(5);
 /// Observer-backed TTL when `CGDisplayRegisterReconfigurationCallback` is
-/// registered and the main run loop is available.
-const ACTIVE_DISPLAY_CACHE_OBSERVER_TTL: Duration = Duration::from_secs(60);
+/// registered and the main run loop is available (matching the Space and
+/// window-parent caches).
+const ACTIVE_DISPLAY_CACHE_OBSERVER_TTL: Duration = Duration::from_secs(300);
 
 struct ActiveDisplaySnapshot {
     fetched_at: Instant,
@@ -60,7 +65,7 @@ fn lock_active_display_cache(
 
 fn active_display_cache_ttl(callback_registered: bool, main_queue_available: bool) -> Duration {
     if callback_registered && main_queue_available {
-        ACTIVE_DISPLAY_CACHE_OBSERVER_TTL
+        jittered_observer_ttl(ACTIVE_DISPLAY_CACHE_OBSERVER_TTL)
     } else {
         ACTIVE_DISPLAY_CACHE_TTL
     }
@@ -77,7 +82,7 @@ pub(crate) fn invalidate_active_display_cache() {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Display {
+pub(crate) struct Display {
     pub id: u32,
     pub main: bool,
     pub frame: WindowBounds,
@@ -86,7 +91,7 @@ pub(super) struct Display {
     pub mirrored: bool,
 }
 
-pub(super) fn main_id() -> u32 {
+pub(crate) fn main_id() -> CGDirectDisplayID {
     // SAFETY: takes nothing and only reads WindowServer state.
     unsafe { CGMainDisplayID() }
 }
@@ -101,6 +106,70 @@ pub(super) fn bounds(id: u32) -> WindowBounds {
     }
 }
 
+type ActiveDisplayFlights = KeyedSingleFlight<(), u64, Option<Vec<Display>>>;
+
+fn active_display_flights() -> &'static ActiveDisplayFlights {
+    static FLIGHTS: OnceLock<ActiveDisplayFlights> = OnceLock::new();
+    FLIGHTS.get_or_init(KeyedSingleFlight::new)
+}
+
+fn lookup_active(cache: &ActiveDisplayCache, ttl: Duration, now: Instant) -> Option<Vec<Display>> {
+    let entry = cache.entry.as_ref()?;
+    let age = now.checked_duration_since(entry.fetched_at)?;
+    (age < ttl).then(|| entry.displays.clone())
+}
+
+fn active_with_flight<N, F>(
+    cache: &Mutex<ActiveDisplayCache>,
+    flights: &ActiveDisplayFlights,
+    ttl: Duration,
+    deadline: Option<Instant>,
+    now: N,
+    fetch: F,
+) -> Bounded<Option<Vec<Display>>>
+where
+    N: Fn() -> Instant,
+    F: FnOnce() -> Option<Vec<Display>>,
+{
+    let hit = {
+        let guard = lock_active_display_cache(cache);
+        lookup_active(&guard, ttl, now())
+    };
+    if let Some(cached) = hit {
+        return Bounded::Ready(Some(cached));
+    }
+    flights.run_until(
+        (),
+        deadline,
+        || lock_active_display_cache(cache).generation,
+        move || {
+            let (generation, started_at) = {
+                let guard = lock_active_display_cache(cache);
+                let current = now();
+                if let Some(cached) = lookup_active(&guard, ttl, current) {
+                    return Some(cached);
+                }
+                (guard.generation, current)
+            };
+            let displays = fetch()?;
+            let replaced = {
+                let mut guard = lock_active_display_cache(cache);
+                if guard.generation == generation {
+                    guard.entry.replace(ActiveDisplaySnapshot {
+                        fetched_at: started_at,
+                        displays: displays.clone(),
+                    })
+                } else {
+                    None
+                }
+            };
+            drop(replaced);
+            Some(displays)
+        },
+    )
+}
+
+#[cfg(test)]
 fn active_display_snapshot_with<N, F>(
     cache: &Mutex<ActiveDisplayCache>,
     ttl: Duration,
@@ -111,27 +180,11 @@ where
     N: Fn() -> Instant,
     F: FnOnce() -> Option<Vec<Display>>,
 {
-    let (generation, started_at) = {
-        let guard = lock_active_display_cache(cache);
-        let current = now();
-        if let Some(entry) = guard.entry.as_ref() {
-            if let Some(age) = current.checked_duration_since(entry.fetched_at) {
-                if age < ttl {
-                    return Some(entry.displays.clone());
-                }
-            }
-        }
-        (guard.generation, current)
-    };
-    let displays = fetch()?;
-    let mut guard = lock_active_display_cache(cache);
-    if guard.generation == generation {
-        guard.entry = Some(ActiveDisplaySnapshot {
-            fetched_at: started_at,
-            displays: displays.clone(),
-        });
+    let flights = ActiveDisplayFlights::new();
+    match active_with_flight(cache, &flights, ttl, None, now, fetch) {
+        Bounded::Ready(displays) => displays,
+        Bounded::TimedOut => unreachable!("unbounded active-display lookup cannot time out"),
     }
-    Some(displays)
 }
 
 fn fetch_active_displays() -> Option<Vec<Display>> {
@@ -140,31 +193,98 @@ fn fetch_active_displays() -> Option<Vec<Display>> {
     let read = ids.into_iter().map(|id| {
         let display = CGDisplay::new(id);
         let mode = display.display_mode();
-        let scale = mode.map(|mode| mode.pixel_width() as f64 / mode.width() as f64);
+        let scale = mode.and_then(|mode| backing_scale(mode.width(), mode.pixel_width()));
         Display {
             id,
             main: id == main,
             frame: bounds(id),
-            scale: scale.filter(|scale| scale.is_finite() && *scale > 0.0),
+            scale,
             mirrored: display.mirrors_display() != 0,
         }
     });
     Some(read.collect())
 }
 
-pub(super) fn active() -> Vec<Display> {
+pub(super) fn active_within(deadline: Option<Instant>) -> Bounded<Vec<Display>> {
     let callback_registered = crate::os::screen::watch_displays();
     let ttl = active_display_cache_ttl(
         callback_registered,
         crate::ax::main_thread::main_queue_available(),
     );
-    active_display_snapshot_with(
+    match active_with_flight(
         active_display_cache(),
+        active_display_flights(),
         ttl,
+        deadline,
         Instant::now,
         fetch_active_displays,
-    )
-    .unwrap_or_default()
+    ) {
+        Bounded::Ready(displays) => Bounded::Ready(displays.unwrap_or_default()),
+        Bounded::TimedOut => Bounded::TimedOut,
+    }
+}
+
+pub(super) fn active() -> Vec<Display> {
+    match active_within(None) {
+        Bounded::Ready(displays) => displays,
+        Bounded::TimedOut => Vec::new(),
+    }
+}
+
+fn backing_scale(points: u64, pixels: u64) -> Option<f64> {
+    (points > 0 && pixels > 0).then(|| pixels as f64 / points as f64)
+}
+
+impl Display {
+    // A mode's dimensions are integral. Keep the desktop's published
+    // half-step rounding while window capture can still use the exact ratio.
+    pub(crate) fn backing_scale(&self) -> f64 {
+        (self.scale.unwrap_or(1.) * 2.).round().max(1.) / 2.
+    }
+
+    fn name(&self) -> String {
+        format!("display-{}", self.id)
+    }
+
+    pub(crate) fn monitor(&self) -> Monitor {
+        let display = CGDisplay::new(self.id);
+        self.report(display.is_active() && !display.is_asleep())
+    }
+
+    fn report(&self, awake: bool) -> Monitor {
+        Monitor {
+            name: self.name(),
+            primary: self.main,
+            powered: awake,
+            size: Some((self.frame.width as u32, self.frame.height as u32)),
+            scale: self.backing_scale(),
+            frame_origin: awake.then_some((self.frame.x as i32, self.frame.y as i32)),
+        }
+    }
+}
+
+/// The cursor overlay, desktop report and capture all see the same list.
+pub(crate) fn desktop() -> Vec<Display> {
+    let mut displays = active();
+    displays.retain(|d| !d.mirrored && edges(&d.frame).is_some());
+    displays.sort_by_key(|d| !d.main);
+    displays
+}
+
+/// A sleeping display may be online but missing from the active list until
+/// wake_for_capture. Do not wake the Mac for an unknown id.
+pub(crate) fn capture_id(selector: Option<&str>) -> Result<CGDirectDisplayID, Refusal> {
+    let Some(name) = selector.filter(|s| *s != "primary") else {
+        return Ok(main_id());
+    };
+    name.strip_prefix("display-")
+        .and_then(|id| id.parse::<CGDirectDisplayID>().ok())
+        .filter(|id| *id != 0 && format!("display-{id}") == name)
+        .filter(|&id| {
+            let display = CGDisplay::new(id);
+            display.is_online() && display.mirrors_display() == 0
+        })
+        .ok_or_else(|| Refusal::display_unavailable(name))
 }
 
 /// Left, top, right and bottom of a rectangle that has a finite area.
@@ -309,6 +429,80 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a live Retina display"]
+    fn main_display_scale_matches_current_mode() {
+        let mode = CGDisplay::main().display_mode().unwrap();
+        assert!(mode.pixel_width() > mode.width());
+        let expected = (mode.pixel_width() as f64 / mode.width() as f64 * 2.).round() / 2.;
+        let primary = desktop().into_iter().find(|d| d.main).unwrap();
+        assert_eq!(primary.backing_scale(), expected);
+        assert_eq!(capture_id(Some(&primary.name())).unwrap(), primary.id);
+    }
+
+    #[test]
+    fn display_mode_widths_preserve_rounding_and_fallbacks() {
+        let mut display = two()[0].clone();
+        for (points, pixels, scale) in [
+            (1920, 3840, 2.),
+            (1920, 2879, 1.5),
+            (0, 3840, 1.),
+            (1920, 0, 1.),
+        ] {
+            display.scale = backing_scale(points, pixels);
+            assert_eq!(display.backing_scale(), scale);
+        }
+    }
+
+    #[test]
+    fn desktop_reports_the_same_ids_points_and_scales_as_window_capture() {
+        use cua_driver_core::os::{Display as Desktop, DisplayFrame};
+        let [main, left] = two();
+        let above = display(7, rect(-4333., -1440., 5120., 1440.), 1.5);
+        let layout = Desktop::from_primary(
+            "points",
+            vec![left.report(true), main.report(true), above.report(true)],
+        )
+        .unwrap();
+        assert_eq!(
+            layout.monitors.as_ref().unwrap().outputs[0].name,
+            "display-1"
+        );
+        for selector in [None, Some("primary"), Some("display-1")] {
+            assert_eq!(
+                layout.frame(selector).unwrap(),
+                DisplayFrame {
+                    origin: (0, 0),
+                    screen: (1512, 982),
+                    scale: 2.,
+                }
+            );
+        }
+        assert_eq!(
+            layout.frame(Some("display-2")).unwrap(),
+            DisplayFrame {
+                origin: (-2560, 0),
+                screen: (2560, 1440),
+                scale: 1.,
+            }
+        );
+        assert_eq!(
+            layout.frame(Some("display-7")).unwrap(),
+            DisplayFrame {
+                origin: (-4333, -1440),
+                screen: (5120, 1440),
+                scale: 1.5,
+            }
+        );
+        assert!(layout.frame(Some("display-3")).is_err());
+        let asleep =
+            Desktop::from_primary("points", vec![main.report(true), left.report(false)]).unwrap();
+        assert!(asleep.frame(Some("display-2")).is_err());
+        for id in ["display-0", "display-01", "display-", "1", "main"] {
+            assert!(capture_id(Some(id)).is_err());
+        }
+    }
+
+    #[test]
     fn a_size_is_certain_only_for_a_plain_window_on_one_display() {
         let size = |window: &WindowDescription| certain_size(window, &two());
         let on = |x, w, h| window(rect(x, 10.5, w, h));
@@ -415,7 +609,7 @@ mod tests {
         );
         assert_eq!(
             active_display_cache_ttl(true, true),
-            ACTIVE_DISPLAY_CACHE_OBSERVER_TTL
+            jittered_observer_ttl(ACTIVE_DISPLAY_CACHE_OBSERVER_TTL)
         );
 
         let cache = Mutex::new(ActiveDisplayCache::new());
@@ -534,6 +728,166 @@ mod tests {
         assert!(
             guard.entry.is_none(),
             "displays_changed must clear cached active-display snapshot"
+        );
+    }
+
+    #[test]
+    fn active_display_cache_ttl_expiry_and_reconfig_invalidation() {
+        assert_eq!(
+            active_display_cache_ttl(false, false),
+            ACTIVE_DISPLAY_CACHE_TTL
+        );
+        assert_eq!(
+            active_display_cache_ttl(true, false),
+            ACTIVE_DISPLAY_CACHE_TTL
+        );
+        assert_eq!(
+            active_display_cache_ttl(false, true),
+            ACTIVE_DISPLAY_CACHE_TTL
+        );
+        assert_eq!(ACTIVE_DISPLAY_CACHE_OBSERVER_TTL, Duration::from_secs(300));
+        let observer_ttl = active_display_cache_ttl(true, true);
+        assert_eq!(
+            observer_ttl,
+            jittered_observer_ttl(ACTIVE_DISPLAY_CACHE_OBSERVER_TTL)
+        );
+        assert!(
+            observer_ttl >= Duration::from_secs(255) && observer_ttl <= Duration::from_secs(345)
+        );
+
+        let cache = Mutex::new(ActiveDisplayCache::new());
+        let flights = ActiveDisplayFlights::new();
+        let t0 = Instant::now();
+        let first = vec![display(1, rect(0., 0., 1000., 800.), 2.0)];
+        let second = vec![display(2, rect(0., 0., 1920., 1080.), 1.0)];
+
+        // Failed fetches (`None`) are not cached.
+        assert_eq!(
+            active_with_flight(&cache, &flights, observer_ttl, None, || t0, || None),
+            Bounded::Ready(None)
+        );
+        assert!(cache.lock().unwrap().entry.is_none());
+
+        assert_eq!(
+            active_with_flight(
+                &cache,
+                &flights,
+                observer_ttl,
+                None,
+                || t0,
+                || Some(first.clone())
+            ),
+            Bounded::Ready(Some(first.clone()))
+        );
+        assert_eq!(
+            active_with_flight(
+                &cache,
+                &flights,
+                observer_ttl,
+                None,
+                || t0 + Duration::from_secs(200),
+                || panic!("display snapshot must remain warm within jittered 300 s TTL")
+            ),
+            Bounded::Ready(Some(first))
+        );
+        assert_eq!(
+            active_with_flight(
+                &cache,
+                &flights,
+                observer_ttl,
+                None,
+                || t0 + observer_ttl,
+                || Some(second.clone())
+            ),
+            Bounded::Ready(Some(second))
+        );
+
+        let _serial = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = crate::os::screen::display_changes();
+        let gen_before = lock_active_display_cache(active_display_cache()).generation;
+        crate::os::screen::report_display_change_for_test();
+        assert!(crate::os::screen::display_changes() > before);
+        let guard = lock_active_display_cache(active_display_cache());
+        assert!(guard.generation > gen_before);
+        assert!(guard.entry.is_none());
+    }
+
+    #[test]
+    fn active_display_single_flight_coalesces_and_fences_invalidations() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc, Arc,
+        };
+
+        let cache = Arc::new(Mutex::new(ActiveDisplayCache::new()));
+        let flights = Arc::new(ActiveDisplayFlights::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let ttl = Duration::from_secs(300);
+
+        let d1 = vec![display(1, rect(0., 0., 1280., 720.), 2.0)];
+        let d2 = vec![display(2, rect(0., 0., 2560., 1440.), 1.0)];
+
+        let c1 = Arc::clone(&cache);
+        let f1 = Arc::clone(&flights);
+        let n1 = Arc::clone(&calls);
+        let d1_clone = d1.clone();
+        let t1 = std::thread::spawn(move || {
+            active_with_flight(&c1, &f1, ttl, None, Instant::now, || {
+                n1.fetch_add(1, Ordering::SeqCst);
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Some(d1_clone)
+            })
+        });
+        entered_rx.recv().expect("display leader entered");
+
+        let c2 = Arc::clone(&cache);
+        let f2 = Arc::clone(&flights);
+        let n2 = Arc::clone(&calls);
+        let t2 = std::thread::spawn(move || {
+            active_with_flight(&c2, &f2, ttl, None, Instant::now, || {
+                n2.fetch_add(1, Ordering::SeqCst);
+                Some(Vec::new())
+            })
+        });
+        let timed_out = active_with_flight(
+            &cache,
+            &flights,
+            ttl,
+            Some(Instant::now() + Duration::from_millis(20)),
+            Instant::now,
+            || panic!("coalesced display waiter must not fetch on timeout"),
+        );
+        assert_eq!(timed_out, Bounded::TimedOut);
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while flights.flight_holders(&()) < 4 {
+            assert!(
+                Instant::now() < wait_deadline,
+                "display follower did not join in-flight leader"
+            );
+            std::thread::yield_now();
+        }
+        cache.lock().unwrap().invalidate();
+        let fresh = active_with_flight(&cache, &flights, ttl, None, Instant::now, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(d2.clone())
+        });
+        assert_eq!(fresh, Bounded::Ready(Some(d2.clone())));
+
+        let _ = release_tx.send(());
+        assert_eq!(t1.join().unwrap(), Bounded::Ready(Some(d1.clone())));
+        assert_eq!(t2.join().unwrap(), Bounded::Ready(Some(d1)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            active_with_flight(&cache, &flights, ttl, None, Instant::now, || {
+                panic!("fresh post-invalidation display snapshot must remain cached")
+            }),
+            Bounded::Ready(Some(d2))
         );
     }
 }

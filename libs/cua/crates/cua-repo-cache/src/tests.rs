@@ -193,7 +193,7 @@ async fn the_cache_stays_within_its_cap_under_churn_and_drops_the_least_recently
                 .used_ms
                 .saturating_sub(EVICTION_GRACE.as_millis() as u64 * 2)
                 .min(store::now_ms() - 1_000_000);
-            store::publish(&root, &e, false).unwrap();
+            store::publish(&root, &e, None).unwrap();
         }
         let on_disk = store::dir_size(&store::m_dir(&root));
         let held: u64 = c.entries().iter().map(|e| e.bytes).sum();
@@ -219,6 +219,35 @@ async fn nothing_is_taken_in_while_the_cache_is_full_of_recently_used_mirrors() 
     assert_eq!(c.ensure(&b).await, Outcome::Skipped(Reason::CacheFull));
     assert_eq!(c.entries().len(), 1);
     assert!(std::fs::read_dir(store::tmp_dir(&root)).map_or(true, |mut d| d.next().is_none()));
+}
+
+/// Room held by mirrors nobody uses is room: they go for a new one, and for
+/// one that grew.
+#[tokio::test]
+async fn a_mirror_nobody_uses_makes_room_for_another() {
+    let (_t, src, root) = dirs();
+    let (a, b) = (source(&src, "a", 2, 100), source(&src, "b", 2, 100));
+    let c = cache(&root, Some(300 * 1024));
+    let age = |key: &str| {
+        let mut e = store::entry(&root, key).unwrap();
+        e.used_ms -= EVICTION_GRACE.as_millis() as u64 * 2;
+        store::publish(&root, &e, None).unwrap();
+    };
+    assert!(matches!(c.ensure(&a).await, Outcome::Filled { .. }));
+    age(&a.key);
+    let out = c.ensure(&b).await;
+    assert!(matches!(out, Outcome::Filled { .. }), "{out:?}");
+    let keys = || -> Vec<String> { c.entries().into_iter().map(|e| e.key).collect() };
+    assert_eq!(keys(), std::slice::from_ref(&b.key));
+
+    let small = source(&src, "small", 1, 40);
+    let out = c.ensure(&small).await;
+    assert!(matches!(out, Outcome::Filled { .. }), "{out:?}");
+    age(&small.key);
+    add_commit(&src.join("b"), 74, 80);
+    std::fs::write(store::side(&root, &b.key, "fresh"), "1\n").unwrap();
+    assert_eq!(c.ensure(&b).await, Outcome::Refreshed { changed: true });
+    assert_eq!(keys(), std::slice::from_ref(&b.key));
 }
 
 #[tokio::test]
@@ -290,7 +319,12 @@ async fn hits_reported_by_a_space_show_in_the_week() {
 /// A clone made the way a Space makes it: the cache's system git config, the
 /// helper on PATH, the mirror under the cache root.
 fn clone_like_a_space(root: &Path, url: &str, dest: &Path, extra: &[&str]) -> std::process::Output {
-    Command::new("git")
+    space_clone(root, url, dest, extra).output().unwrap()
+}
+
+fn space_clone(root: &Path, url: &str, dest: &Path, extra: &[&str]) -> Command {
+    let mut clone = Command::new("git");
+    clone
         .args(["clone", "-q"])
         .args(extra)
         .arg(url)
@@ -306,9 +340,57 @@ fn clone_like_a_space(root: &Path, url: &str, dest: &Path, extra: &[&str]) -> st
                 root.join("bin").display(),
                 std::env::var("PATH").unwrap()
             ),
-        )
-        .output()
-        .unwrap()
+        );
+    clone
+}
+
+/// `git clone --reference` names a repository to borrow objects from: the
+/// clone keeps borrowing from it, whatever the cache holds.
+#[tokio::test]
+async fn a_clone_that_borrows_from_another_repository_keeps_what_it_borrows() {
+    let (t, src, root) = dirs();
+    let repo = source(&src, "a", 2, 16);
+    let c = cache(&root, Some(1 << 30));
+    assert!(matches!(c.ensure(&repo).await, Outcome::Filled { .. }));
+    // The user's own copy has a commit the mirror does not.
+    add_commit(&src.join("a"), 75, 16);
+    git(&src, &["clone", "-q", "a", "mine"]);
+    // Git finds its transports here first: this `https` one serves the test's
+    // local repository.
+    let bin = t.path().join("exec");
+    std::fs::create_dir(&bin).unwrap();
+    let https = bin.join("git-remote-https");
+    std::fs::write(
+        &https,
+        "#!/bin/sh\nread -r _\nprintf 'connect\\n\\n'\nread -r _\nprintf '\\n'\n\
+         exec git upload-pack \"${2#file://}\"\n",
+    )
+    .unwrap();
+    store::set_mode(&https, 0o755).unwrap();
+    let mine = src.join("mine");
+    // Past the lease (the remote is asked), then within it.
+    for fresh in [1, store::now_ms() / 1000] {
+        std::fs::write(store::side(&root, &repo.key, "fresh"), format!("{fresh}\n")).unwrap();
+        let dest = t.path().join(format!("clone-{fresh}"));
+        let borrow = ["--reference", mine.to_str().unwrap()];
+        let out = space_clone(&root, &repo.url, &dest, &borrow)
+            .env("GIT_EXEC_PATH", &bin)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(git(&dest, &["fsck", "--connectivity-only"]), "");
+        assert_eq!(
+            git(&dest, &["rev-parse", "HEAD"]),
+            git(&src.join("a"), &["rev-parse", "HEAD"])
+        );
+        let borrowed = std::fs::read_to_string(dest.join(".git/objects/info/alternates"));
+        assert!(
+            borrowed
+                .as_ref()
+                .is_ok_and(|b| b.contains("mine/.git/objects")),
+            "{borrowed:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -346,6 +428,74 @@ async fn a_clone_through_the_helper_is_complete_independent_and_matches_the_remo
     c.clear();
     assert_eq!(git(&dest, &["fsck", "--full"]), "");
     assert_eq!(git(&dest, &["log", "--oneline"]).lines().count(), 4);
+}
+
+/// The mount belongs to the host's user, not the Space's, and some gits
+/// (2.39.5, say) then refuse `upload-pack`, after the helper took the fetch
+/// over from the plain way. Others (2.50) only refuse to work in the
+/// repository, so the `git` here asks that first.
+#[tokio::test]
+async fn the_mirror_of_another_user_is_served() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let (t, src, root) = dirs();
+    let repo = source(&src, "a", 4, 64);
+    let c = cache(&root, Some(1 << 30));
+    assert!(matches!(c.ensure(&repo).await, Outcome::Filled { .. }));
+    let path = std::env::var("PATH").unwrap();
+    let real = std::env::split_paths(&path)
+        .map(|d| d.join("git"))
+        .find(|p| p.is_file())
+        .unwrap();
+    let bin = t.path().join("strict-bin");
+    std::fs::create_dir(&bin).unwrap();
+    let strict = bin.join("git");
+    std::fs::write(
+        &strict,
+        format!(
+            "#!/bin/sh\nreal='{}'\nfor mirror; do :; done\ncase \" $* \" in\n  \
+             *' upload-pack '*)\n    config=\n    [ \"$1\" = -c ] && config=$2\n    \
+             env -u GIT_DIR \"$real\" -c \"${{config:-core.bare=true}}\" -C \"$mirror\" \
+             rev-parse --git-dir >/dev/null || exit 128 ;;\nesac\nexec \"$real\" \"$@\"\n",
+            real.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&strict, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // What git runs for a clone that is just starting.
+    let dest = t.path().join("clone");
+    git(t.path(), &["init", "-q", dest.to_str().unwrap()]);
+    let mut helper = Command::new(root.join("bin").join(shim::HELPER_NAME))
+        .args(["origin", &format!("{}::{}", repo.key, repo.url)])
+        .env("GIT_DIR", dest.join(".git"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+        .env("CUA_REPO_CACHE_ROOT", &root)
+        .env("CUA_REPO_CACHE_LOG", root.join("guest.log"))
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Asks for the refs, then for nothing.
+    helper
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"capabilities\nconnect git-upload-pack\n0000")
+        .unwrap();
+    let out = helper.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let head = git(&src.join("a"), &["rev-parse", "HEAD"]);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&head),
+        "{out:?}"
+    );
+    let log = std::fs::read_to_string(root.join("guest.log")).unwrap();
+    assert!(log.contains(&format!("hit_lease {}", repo.key)), "{log}");
 }
 
 #[tokio::test]
@@ -499,6 +649,22 @@ async fn turning_the_cache_off_stops_spaces_using_what_it_holds() {
         !std::fs::read_to_string(root.join("gitconfig"))
             .unwrap()
             .contains(&repo.key)
+    );
+    // A Space may still report a damaged mirror: that one goes, the rest stay
+    // unused.
+    let other = source(&src, "b", 2, 16);
+    assert!(matches!(on.ensure(&other).await, Outcome::Filled { .. }));
+    off.sync_config();
+    let packs = store::mirror_dir(&root, &other.key).join("objects/pack");
+    let damaged = packs.join(&store::entry(&root, &other.key).unwrap().packs[0].name);
+    std::fs::remove_file(damaged).unwrap();
+    off.ingest_guest_log(&format!("1700000000 skipped {} 0\n", other.key));
+    assert!(store::entry(&root, &other.key).is_none());
+    assert!(
+        !std::fs::read_to_string(root.join("gitconfig"))
+            .unwrap()
+            .contains(&repo.key),
+        "the cache is on again"
     );
     // The mirrors stay until they are cleared, and come back when it is on again.
     assert_eq!(on.entries().len(), 1);
@@ -778,4 +944,367 @@ fn the_cache_has_a_directory_of_its_own_and_drops_what_an_older_version_kept() {
     std::fs::remove_dir(&legacy).unwrap();
     store::retire_legacy(&legacy).unwrap();
     assert!(!legacy.exists());
+}
+
+/// Answers each `GET` with what `answer` makes of its path: a status code, a
+/// `Location` and a body.
+fn http_server(
+    answer: impl Fn(&str) -> (u16, Option<String>, Vec<u8>) + Send + 'static,
+) -> std::net::SocketAddr {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let Some(Ok(first)) = lines.next() else {
+                continue;
+            };
+            while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+            let path = first.split(' ').nth(1).unwrap_or("/").to_string();
+            let (code, location, body) = answer(&path);
+            let location = location.map_or(String::new(), |l| format!("Location: {l}\r\n"));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {code} X\r\n{location}Content-Type: text/plain\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(&body);
+        }
+    });
+    addr
+}
+
+/// A public host can answer with a redirect to a host only this machine
+/// reaches: what is there is not mirrored for a Space. A redirect to where a
+/// repository may come from is followed.
+#[tokio::test]
+async fn a_redirect_leads_only_to_a_host_a_repository_may_come_from() {
+    let (_t, src, root) = dirs();
+    source(&src, "a", 2, 16);
+    git(&src, &["clone", "-q", "--bare", "a", "bare.git"]);
+    let bare = src.join("bare.git");
+    git(&bare, &["repack", "-a", "-d", "-q"]);
+    git(&bare, &["update-server-info"]);
+    let inside = http_server(move |path| {
+        let path = path.split('?').next().unwrap_or("");
+        let file = path
+            .strip_prefix("/moved/a.git/")
+            .and_then(|p| std::fs::read(bare.join(p)).ok());
+        file.map_or((404, None, vec![]), |body| (200, None, body))
+    });
+    let public = http_server(move |path| {
+        let to = path.replacen("/o/a/", "/moved/a.git/", 1);
+        (302, Some(format!("http://{inside}{to}")), vec![])
+    });
+    let mut repo = repo_url(Path::new("/"));
+    repo.url = format!("http://{public}/o/a");
+    repo.host = "1.1.1.1".into();
+
+    let mut c = cache(&root, Some(1 << 30));
+    c.policy = crate::Policy {
+        allow: "http",
+        check_host: true,
+        ..crate::STRICT
+    };
+    assert_eq!(
+        c.ensure(&repo).await,
+        Outcome::Skipped(Reason::HostNotPublic)
+    );
+    assert!(c.entries().is_empty());
+
+    let (_t2, _, root) = dirs();
+    let mut c = cache(&root, Some(1 << 30));
+    c.policy = crate::Policy {
+        allow: "http",
+        check_host: false,
+        ..crate::STRICT
+    };
+    let filled = c.ensure(&repo).await;
+    assert!(matches!(filled, Outcome::Filled { .. }), "{filled:?}");
+    let e = c.entries();
+    assert_eq!(e[0].url, repo.url, "kept under the URL a clone names");
+    assert_eq!(e[0].head, git(&src.join("a"), &["rev-parse", "HEAD"]));
+}
+
+/// What a refresh cut short after its fetch leaves: the mirror's refs and a
+/// new pack, neither on the record.
+fn fetch_without_recording(mirror: &Path, repo: &RepoUrl) {
+    git(
+        mirror,
+        &[
+            "-c",
+            "fetch.unpackLimit=1",
+            "fetch",
+            "-q",
+            &repo.url,
+            "+refs/heads/*:refs/heads/*",
+        ],
+    );
+}
+
+fn pack_names(mirror: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(mirror.join("objects/pack"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".pack"))
+        .collect();
+    v.sort();
+    v
+}
+
+#[tokio::test]
+async fn a_clone_during_a_refresh_has_every_object_its_refs_need() {
+    let (t, src, root) = dirs();
+    let repo = source(&src, "a", 2, 16);
+    let c = cache(&root, Some(1 << 30));
+    assert!(matches!(c.ensure(&repo).await, Outcome::Filled { .. }));
+    add_commit(&src.join("a"), 70, 16);
+    fetch_without_recording(&store::mirror_dir(&root, &repo.key), &repo);
+    store::stamp_fresh(&root, &repo.key, store::now_ms()).unwrap();
+    let dest = t.path().join("clone");
+    let out = clone_like_a_space(&root, &repo.url, &dest, &[]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!dest.join(".git/objects/info/alternates").exists());
+    c.clear();
+    assert_eq!(git(&dest, &["fsck", "--full"]), "");
+    assert_eq!(git(&dest, &["log", "--oneline"]).lines().count(), 3);
+}
+
+#[tokio::test]
+async fn a_refresh_records_the_packs_an_interrupted_one_left() {
+    let (_t, src, root) = dirs();
+    let repo = source(&src, "a", 2, 16);
+    let c = cache(&root, Some(1 << 30));
+    assert!(matches!(c.ensure(&repo).await, Outcome::Filled { .. }));
+    add_commit(&src.join("a"), 71, 16);
+    let mirror = store::mirror_dir(&root, &repo.key);
+    fetch_without_recording(&mirror, &repo);
+    std::fs::write(store::side(&root, &repo.key, "fresh"), "1\n").unwrap();
+    assert_eq!(c.ensure(&repo).await, Outcome::Refreshed { changed: false });
+    let e = &c.entries()[0];
+    let recorded: Vec<String> = e.packs.iter().map(|p| p.name.clone()).collect();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded, pack_names(&mirror));
+    assert_eq!(e.head, git(&src.join("a"), &["rev-parse", "HEAD"]));
+    let ok = std::fs::read_to_string(store::side(&root, &repo.key, "ok")).unwrap();
+    assert!(recorded.iter().all(|n| ok.contains(n)), "{ok}");
+}
+
+#[tokio::test]
+async fn a_refresh_removes_the_partial_packs_a_stopped_download_left() {
+    let (_t, src, root) = dirs();
+    let repo = source(&src, "a", 2, 16);
+    let c = cache(&root, Some(1 << 30));
+    assert!(matches!(c.ensure(&repo).await, Outcome::Filled { .. }));
+    let packs = store::mirror_dir(&root, &repo.key).join("objects/pack");
+    let (old, running) = (packs.join("tmp_pack_old"), packs.join("tmp_pack_new"));
+    for p in [&old, &running] {
+        std::fs::write(p, vec![0u8; 4096]).unwrap();
+    }
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
+    std::fs::write(store::side(&root, &repo.key, "fresh"), "1\n").unwrap();
+    assert_eq!(c.ensure(&repo).await, Outcome::Refreshed { changed: false });
+    assert!(!old.exists(), "the partial pack stays for good");
+    assert!(running.exists(), "another download may be writing it");
+}
+
+#[tokio::test]
+async fn a_refresh_is_no_use_of_a_mirror() {
+    let (_t, src, root) = dirs();
+    let repo = source(&src, "a", 2, 16);
+    let c = cache(&root, Some(1 << 30));
+    assert!(matches!(c.ensure(&repo).await, Outcome::Filled { .. }));
+    let mut e = c.entries().remove(0);
+    e.used_ms -= 3_600_000;
+    store::publish(&root, &e, None).unwrap();
+    for changed in [false, true] {
+        if changed {
+            add_commit(&src.join("a"), 72, 16);
+        }
+        std::fs::write(store::side(&root, &repo.key, "fresh"), "1\n").unwrap();
+        assert_eq!(c.ensure(&repo).await, Outcome::Refreshed { changed });
+        assert_eq!(c.entries()[0].used_ms, e.used_ms, "changed: {changed}");
+    }
+}
+
+#[tokio::test]
+async fn commands_that_name_many_repositories_start_a_bounded_number_of_tasks() {
+    let (_t, _src, root) = dirs();
+    let c = cache(&root, Some(1 << 30));
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    // None of the tasks runs: this test never waits.
+    let before = tasks();
+    for _ in 0..50 {
+        c.learn("git clone https://example.com/o/same");
+    }
+    assert_eq!(tasks() - before, 1, "one repository, one task");
+    for i in 0..500 {
+        c.learn(&format!("git clone https://example.com/o/r{i}"));
+    }
+    assert!(tasks() - before <= 64, "{} tasks", tasks() - before);
+}
+
+#[tokio::test]
+async fn clones_of_a_private_repository_at_once_ask_its_host_once() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let host = http_server(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        (401, None, vec![])
+    });
+    let (_t, _src, root) = dirs();
+    let mut c = cache(&root, Some(1 << 30));
+    c.policy = crate::Policy {
+        allow: "http",
+        check_host: false,
+        ..crate::STRICT
+    };
+    let repo = |name: &str| {
+        let mut r = repo_url(Path::new(name));
+        r.url = format!("http://{host}{name}");
+        r
+    };
+    let private = Outcome::Skipped(Reason::Private);
+    assert_eq!(c.ensure(&repo("/o/one")).await, private);
+    let once = asked.swap(0, Ordering::SeqCst);
+    assert!(once > 0);
+    let many = repo("/o/many");
+    let all = tokio::join!(c.ensure(&many), c.ensure(&many), c.ensure(&many));
+    assert_eq!(all, (private, private, private));
+    assert_eq!(asked.load(Ordering::SeqCst), once);
+}
+
+#[tokio::test]
+async fn a_download_leaves_the_disk_its_free_space() {
+    let (_t, src, root) = dirs();
+    let repo = source(&src, "a", 3, 200);
+    let full = Outcome::Skipped(Reason::DiskFull);
+    let mut c = cache(&root, Some(1 << 30));
+    // Room to start, not to finish.
+    c.policy.free_bytes = |_| Some(crate::fill::KEEP_FREE_BYTES + 100 * 1024);
+    assert_eq!(c.ensure(&repo).await, full);
+    assert!(c.entries().is_empty());
+    assert_eq!(store::dir_size(&root.join("tmp")), 0);
+    c.policy.free_bytes = |_| None;
+    assert!(matches!(c.ensure(&repo).await, Outcome::Filled { .. }));
+    // A refresh downloads too.
+    add_commit(&src.join("a"), 73, 200);
+    std::fs::write(store::side(&root, &repo.key, "fresh"), "1\n").unwrap();
+    c.policy.free_bytes = |_| Some(crate::fill::KEEP_FREE_BYTES - 1);
+    assert_eq!(c.ensure(&repo).await, full);
+    assert_eq!(c.entries().len(), 1, "the mirror stays");
+}
+
+/// The remote can change while a download runs, so the time a Space trusts a
+/// mirror for counts from when the remote's refs were read.
+#[tokio::test]
+async fn a_long_download_does_not_make_a_mirror_look_fresher_than_it_is() {
+    /// When room for the download was looked at: after the refs were read.
+    fn slow(root: &Path) -> Option<u64> {
+        let seen = root.join("seen");
+        if !seen.exists() {
+            std::fs::write(seen, (store::now_ms() / 1000).to_string()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }
+        None
+    }
+    let (_t, src, root) = dirs();
+    let repo = source(&src, "a", 2, 16);
+    let mut c = cache(&root, Some(1 << 30));
+    c.policy.free_bytes = slow;
+    let secs = |p: PathBuf| -> u64 { std::fs::read_to_string(p).unwrap().trim().parse().unwrap() };
+    for refresh in [false, true] {
+        if refresh {
+            add_commit(&src.join("a"), 74, 16);
+            std::fs::write(store::side(&root, &repo.key, "fresh"), "1\n").unwrap();
+            std::fs::remove_file(root.join("seen")).unwrap();
+        }
+        let out = c.ensure(&repo).await;
+        assert!(!matches!(out, Outcome::Skipped(_)), "{out:?}");
+        let (fresh, seen) = (
+            secs(store::side(&root, &repo.key, "fresh")),
+            secs(root.join("seen")),
+        );
+        assert!(
+            fresh > 1 && fresh <= seen,
+            "refresh {refresh}: {fresh} > {seen}"
+        );
+        assert!(c.entries()[0].refreshed_ms / 1000 <= seen);
+    }
+}
+
+/// A public repository that cannot be cached is not downloaded again for
+/// every clone of it, and says why each time. More room is a reason to try.
+#[tokio::test]
+async fn a_repository_that_cannot_be_cached_is_not_downloaded_for_every_clone() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (_t, src, root) = dirs();
+    source(&src, "a", 3, 200);
+    git(&src, &["clone", "-q", "--bare", "a", "bare.git"]);
+    let bare = src.join("bare.git");
+    git(&bare, &["repack", "-a", "-d", "-q"]);
+    git(&bare, &["update-server-info"]);
+    let packs = Arc::new(AtomicUsize::new(0));
+    let (count, served) = (packs.clone(), bare.clone());
+    let host = http_server(move |path| {
+        let path = path.split('?').next().unwrap_or("");
+        if path.ends_with(".pack") {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        let file = path
+            .strip_prefix("/o/")
+            .and_then(|p| p.split_once('/'))
+            .and_then(|(_, p)| std::fs::read(served.join(p)).ok());
+        file.map_or((404, None, vec![]), |body| (200, None, body))
+    });
+    let small = |cap: u64| {
+        let mut c = cache(&root, Some(cap));
+        c.policy = crate::Policy {
+            allow: "http",
+            check_host: false,
+            ..crate::STRICT
+        };
+        c
+    };
+    let repo = |name: &str| {
+        let mut r = repo_url(Path::new(name));
+        r.url = format!("http://{host}/o/{name}");
+        r
+    };
+
+    let big = repo("big");
+    let c = small(100 * 1024);
+    let too_big = Outcome::Skipped(Reason::TooBig);
+    assert_eq!(c.ensure(&big).await, too_big);
+    assert_eq!(packs.swap(0, Ordering::SeqCst), 1);
+    assert_eq!(c.ensure(&big).await, too_big);
+    assert_eq!(packs.load(Ordering::SeqCst), 0, "downloaded again");
+    let roomy = small(1 << 30);
+    let out = roomy.ensure(&big).await;
+    assert!(matches!(out, Outcome::Filled { .. }), "{out:?}");
+
+    // `HEAD` names a branch that is not there: nothing to serve.
+    std::fs::write(bare.join("HEAD"), "ref: refs/heads/gone\n").unwrap();
+    packs.store(0, Ordering::SeqCst);
+    let headless = repo("headless");
+    let bad = Outcome::Skipped(Reason::VerifyFailed);
+    assert_eq!(roomy.ensure(&headless).await, bad);
+    assert_eq!(packs.swap(0, Ordering::SeqCst), 1);
+    assert_eq!(roomy.ensure(&headless).await, bad);
+    assert_eq!(packs.load(Ordering::SeqCst), 0, "downloaded again");
 }

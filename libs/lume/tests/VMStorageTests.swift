@@ -101,6 +101,22 @@ struct VMStorageTests {
         #expect(try fixture.directory(name).name == name)
     }
 
+    @Test("a VM keeps its canonical path when its storage is created")
+    func canonicalPathBeforeCreation() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("lume-canonical-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        let real = root.appendingPathComponent("real")
+        let link = root.appendingPathComponent("link")
+        try fm.createDirectory(at: real, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: link, withDestinationURL: real)
+        let vm = VMDirectory(Path(link.appendingPathComponent("new/storage/vm").path))
+        let before = vm.canonicalPath
+        #expect(before.hasSuffix("/real/new/storage/vm"))
+        try fm.createDirectory(at: vm.dir.url, withIntermediateDirectories: true)
+        #expect(vm.canonicalPath == before)
+    }
+
     @Test("a symbolic link or a file in a VM's place is refused")
     func linkInPlace() throws {
         try fixture.link("linked")
@@ -216,8 +232,9 @@ struct VMStorageTests {
     func cloneFailure() throws {
         let home = Home()
         let source = try fixture.makeVM("source", disk: "source")
+        try FileManager.default.removeItem(at: source.nvramPath.url)
         try FileManager.default.createSymbolicLink(
-            at: source.dir.url.appendingPathComponent("extra"),
+            at: source.nvramPath.url,
             withDestinationURL: fixture.outside.appendingPathComponent("disk.img"))
         #expect(throws: HomeError.self) {
             try home.cloneVMDirectory(
@@ -225,7 +242,8 @@ struct VMStorageTests {
         }
         #expect(try fixture.directories() == ["source"])
 
-        try FileManager.default.removeItem(at: source.dir.url.appendingPathComponent("extra"))
+        try FileManager.default.removeItem(at: source.nvramPath.url)
+        try Data("nvram".utf8).write(to: source.nvramPath.url)
         try home.cloneVMDirectory(
             from: "source", to: "copy", sourceLocation: fixture.storage, destLocation: fixture.storage)
         #expect(try fixture.directories() == ["copy", "source"])
@@ -247,14 +265,22 @@ struct VMStorageTests {
     @Test("a clone that cannot get its own identity is removed")
     @MainActor
     func cloneIdentityFailure() throws {
-        try fixture.makeVM("source", disk: "source")
-        let controller = LumeController(home: Home(), vmFactory: UnusableVMFactory())
-        #expect(throws: UnusableVMFactory.Failure.self) {
+        let source = try fixture.makeVM("source", disk: "source")
+        try Data("not json".utf8).write(to: source.configPath.url)
+        let controller = LumeController(home: Home())
+        #expect(throws: VMDirectoryError.self) {
             try controller.clone(
                 name: "source", newName: "copy", sourceLocation: fixture.storage,
                 destLocation: fixture.storage)
         }
         #expect(try fixture.directories() == ["source"])
+    }
+
+    @Test("a VM directory error says what went wrong")
+    func directoryErrorMessage() {
+        let error: Error = VMDirectoryError.diskOperationFailed("could not sync VM directory")
+        #expect(
+            error.localizedDescription == "Disk operation failed: could not sync VM directory")
     }
 
     // MARK: - Create, delete and rename through the controller
@@ -316,7 +342,7 @@ struct VMStorageTests {
     func cancelledPullKeepsForeignVM() async throws {
         let vm = try fixture.directory("vm")
         let task = Task { @MainActor in
-            try await LumeController.removingNewVMDirectoryOnCancel(vm) { _ in
+            try await LumeController.removingNewVMDirectoryOnFailure(vm) { _ in
                 try fixture.makeVM("vm", disk: "foreign")
                 throw CancellationError()
             }

@@ -4,6 +4,8 @@ processes."""
 from __future__ import annotations
 
 import asyncio
+import copy
+import hashlib
 import itertools
 import json
 import types
@@ -458,16 +460,21 @@ class FakeVolume:
     def __init__(self):
         self.files: Dict[str, bytes] = {}
 
+    def _etag(self, path):
+        return hashlib.sha256(self.files[path]).hexdigest() if path in self.files else None
+
     async def volume_write(self, path, content, if_etag, create_only, view):
         if create_only and path in self.files:
             raise CuaError("already exists")
+        if if_etag is not None and if_etag != self._etag(path):
+            raise CuaError("the file changed: if_etag does not match")
         self.files[path] = bytes(content)
         return types.SimpleNamespace(size=len(content), modified_ms=1_700_000_000_000)
 
     async def volume_read(self, path, version, view):
         if path not in self.files:
             raise NotFound(path)
-        return types.SimpleNamespace(content=self.files[path])
+        return types.SimpleNamespace(content=self.files[path], etag=self._etag(path))
 
     async def volume_delete(self, path, if_etag, view):
         self.files.pop(path, None)
@@ -518,6 +525,12 @@ class FakeBackend:
 
     def template(self, name):
         return self.templates.get(name)
+
+    def edit_templates(self, change):
+        templates = copy.deepcopy(self.templates)  # nothing is kept when `change` raises
+        result = change(templates)
+        self.templates = templates
+        return result
 
     async def delete_template(self, name):
         return self.templates.pop(name, None) is not None

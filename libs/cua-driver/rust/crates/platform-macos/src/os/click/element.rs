@@ -24,11 +24,10 @@ use crate::{
     input::mouse::{click_desktop, click_pid, Aim, PidClick},
     key_focus_guard::{stacked, KEY_FOCUS},
     os::{
+        event_transport,
         foreground::Guard,
         gate::{self, Asked},
-        menu,
-        native::event_transport,
-        px_frame,
+        menu, px_frame,
         refuse::input_failed,
         text,
     },
@@ -42,7 +41,7 @@ use cua_driver_core::{
     desktop_state::{desktop, Dispatch},
     element_token::STALE_TOKEN_ERROR,
     interactive_input::PointerButton,
-    os_backend::{notes, DeliveryOutcome, Refusal, RefusalCode},
+    os::{notes, DeliveryOutcome, Refusal, RefusalCode},
     security_prompt::PromptInput,
 };
 use cursor_overlay::{CursorRegistry, OverlayCommand, OVERLAY};
@@ -536,7 +535,7 @@ impl ElementClick {
 
     /// A pixel route needs fresh capture geometry and stricter admission.
     /// Never run either on the advertised AXPress path.
-    fn pixel_target(&self, center: (f64, f64)) -> Option<Aim> {
+    pub(super) fn pixel_target(&self, center: (f64, f64)) -> Option<Aim> {
         let frame = px_frame::resolve_window_px_frame(self.wid).ok()?;
         if !self.mode.is_foreground() {
             let action = BackgroundAction::WindowPointer;
@@ -583,6 +582,7 @@ impl AdmittedClick {
         let mut windows = self.windows.clone();
         let snapshot = WindowChangeDetector::snapshot_with_windows(prior, &mut windows);
         let stack = windows.as_deref().map(stacked);
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let guard = KEY_FOCUS.guard(click.pid, prior, "click.AXPress", stack.as_ref());
         let read_at = self.window.as_ref().map(|(_, epoch)| *epoch);
         let pressed = Dispatch::current().check().and_then(|()| {
@@ -597,6 +597,7 @@ impl AdmittedClick {
         let suspicion = pressed.as_ref().ok().and_then(Clicked::noop_suspicion);
         guard.finish();
         apps::invalidate_frontmost_pid_cache();
+        crate::windows::invalidate_window_description_cache();
         let acted_at = Instant::now();
         let changes = snapshot.detect();
         apps::invalidate_frontmost_pid_cache();
@@ -608,6 +609,7 @@ impl AdmittedClick {
 
     /// The pointer click of a window that stays behind. Blocks.
     pub(super) fn click_behind(&self) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (click, center) = (&self.click, self.pointer_center()?);
         let bounds = self.window.as_ref().map(|(window, _)| &window.bounds);
         let sent = click
@@ -875,9 +877,8 @@ pub(super) fn gate_covers_pointer(
             .is_execute()
 }
 
-/// Click an element that does not advertise AXPress by what it can take instead; `None` when
-/// nothing fits. A label or row of an AppKit collection is one: a verified AXSelected write beats a
-/// hollow press.
+/// Click an element with no working AXPress by what it can take instead; `None` when nothing fits.
+/// A label or row of an AppKit collection is one: a verified AXSelected write beats a hollow press.
 pub(super) fn click_without_press(
     click: &ElementClick,
     role: &str,
@@ -909,6 +910,14 @@ pub(super) fn click_without_press(
     let aim = || center.and_then(|point| click.pixel_target(point));
     if is_text_entry_role(role) && selection.is_none() {
         return focus_text_entry(click, role, aim).map(Some);
+    }
+
+    // Date and time segments take keyboard focus even though they aren't text roles.
+    // If AX focus fails, keep the guarded pointer route below.
+    if selection.is_none() && role == "AXIncrementor" && text::is_date_or_time_segment(element) {
+        if let Ok(focused) = focus_text_entry(click, role, || None) {
+            return Ok(Some(focused));
+        }
     }
 
     // Chromium performs AXPress only in screen-reader mode, and AX reports success all the same.
@@ -1125,7 +1134,9 @@ pub(super) fn perform_ax_click(
     let unadvertised = !advertised.iter().any(|action| action == ax_action);
     let press = ax_action == "AXPress";
     let desktop_changed = || target.epoch != desktop().snapshot().epoch;
-    if press && unadvertised {
+    // Chromium in screen-reader mode advertises a press on a date segment that does nothing.
+    let segment = press && role == "AXIncrementor" && text::is_date_or_time_segment(element);
+    if press && (unadvertised || segment) {
         ensure_sheet_target(&click.element)?;
         if desktop_changed() {
             ensure_observed_identity(&click.element)?;

@@ -485,6 +485,10 @@ def build(tmp_path, monkeypatch):
                 (modules / "@bubblewrap" / package / "package.json").write_text(
                     json.dumps({"version": BUBBLEWRAP_VERSION})
                 )
+            for file, old, _ in android._BUBBLEWRAP_EDITS:
+                (modules / file).parent.mkdir(parents=True, exist_ok=True)
+                with (modules / file).open("a") as source:
+                    source.write(f"{old}\n")
             (modules / ".bin").mkdir()
             (modules / ".bin" / "bubblewrap").write_text("")
         elif str(BW_INIT) in argv:
@@ -501,6 +505,33 @@ def build(tmp_path, monkeypatch):
     monkeypatch.setattr(android._plat, "system", lambda: "Linux")
     monkeypatch.setattr(android.subprocess, "run", run)
     return SimpleNamespace(written=written, commands=commands, passwords=passwords, home=home)
+
+
+@pytest.mark.parametrize("signed", [True, False])
+async def test_only_the_signed_apk_is_returned(build, monkeypatch, signed):
+    run = android.subprocess.run
+
+    def with_leftovers(argv, **kwargs):
+        result = run(argv, **kwargs)
+        if str(argv[-1]) == "build":
+            directory = Path(kwargs["cwd"])
+            outputs = directory / "app" / "build" / "outputs"
+            outputs.mkdir(parents=True)
+            (outputs / "app-release-unsigned.apk").write_text("")
+            (directory / "app-release-unsigned-aligned.apk").write_text("")
+            (directory / "app-release-signed.apk").unlink()
+            if signed:
+                (directory / "app-release-signed.apk").write_text("")
+        return result
+
+    monkeypatch.setattr(android.subprocess, "run", with_leftovers)
+    building = android.AndroidEmulatorRuntime._build_pwa_apk(URL, "com.example.app")
+    if signed:
+        apk, _ = await building
+        assert apk.name == "app-release-signed.apk"
+    else:
+        with pytest.raises(RuntimeError, match="no signed APK"):
+            await building
 
 
 async def test_build_uses_the_pinned_bubblewrap(build):

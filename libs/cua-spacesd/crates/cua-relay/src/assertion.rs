@@ -76,11 +76,15 @@ pub struct AssertionClaims {
     /// device session). Additive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev: Option<String>,
-    /// The device class (`mobile`, see [`crate::phone`]); absent for a computer.
+    /// The device class (`mobile`, see [`crate::phone`], or `connector`, see
+    /// [`crate::connector`]); absent for a computer.
     /// A machine that predates it sees a full caller, which is why the relay
     /// also limits a phone's calls itself. Additive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dcls: Option<String>,
+    /// The chat a `connector` call is for: `chatgpt` or `claude`. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
     /// When the user last signed in interactively (Unix seconds), as the
     /// identity provider's verified token says ([`crate::oidc::Identity`]);
     /// absent when it did not. Refreshing a session keeps it. Additive.
@@ -137,12 +141,17 @@ impl RelayKey {
     }
 
     /// Loads the key at `path`, creating it (0600) on first use, so a relay
-    /// restart keeps the key machines pinned.
+    /// restart keeps the key machines pinned. A key that is there but cannot
+    /// be read is an error, never a reason to replace it.
     pub fn load_or_create(path: &std::path::Path) -> std::io::Result<Self> {
         remove_stale_temps(path)?;
-        if let Ok(der) = std::fs::read(path) {
-            return Self::from_pkcs8(&der)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+        match std::fs::read(path) {
+            Ok(der) => {
+                return Self::from_pkcs8(&der)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         let rng = ring::rand::SystemRandom::new();
         let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng)
@@ -523,6 +532,24 @@ mod tests {
         assert_eq!(RelayKey::load_or_create(&path).unwrap().kid(), key.kid());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_signing_key_is_an_error_and_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signing.key");
+        let kid = RelayKey::load_or_create(&path).unwrap().kid().to_owned();
+        let mode = |m| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+        if std::fs::read(&path).is_ok() {
+            return; // Root reads any file.
+        }
+        let loaded = RelayKey::load_or_create(&path);
+        assert!(loaded.is_err(), "a second key was made: {loaded:?}");
+        mode(0o600).unwrap();
+        assert_eq!(RelayKey::load_or_create(&path).unwrap().kid(), kid);
+    }
+
     #[test]
     fn removing_stale_temps_racing_their_removal_does_not_fail() {
         use std::sync::{Arc, Barrier};
@@ -643,6 +670,7 @@ mod tests {
             space_role: None,
             dev: None,
             dcls: None,
+            client: None,
             auth_time: None,
         }
     }

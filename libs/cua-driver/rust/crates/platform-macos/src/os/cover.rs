@@ -7,7 +7,7 @@ use crate::windows::{on_screen_descriptions, OnScreenWindows, WindowDescription}
 use cua_driver_core::{
     action_record::EscalationKind,
     desktop_pointer::{self, WindowUnderPoint},
-    os_backend::{Refusal, RefusalCode},
+    os::{Refusal, RefusalCode},
 };
 
 /// The topmost ordinary window at a screen point, the driver's own left out. `windows` is front to
@@ -71,6 +71,7 @@ pub(crate) async fn refuse_point_under_own_popup(
     mut windows: OnScreenWindows,
 ) -> Result<OnScreenWindows, Refusal> {
     let (cover, windows) = tokio::task::spawn_blocking(move || {
+        windows.clear_if_stale_for_snapshot(cua_driver_core::desktop_state::desktop().snapshot());
         let cover = if let Some(slice) = windows.as_deref() {
             crate::windows::same_app_surface_over_in(slice, pid, window_id, x, y)
         } else {

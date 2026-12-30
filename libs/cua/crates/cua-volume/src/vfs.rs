@@ -20,8 +20,9 @@
 //!   based on it, the store's version is copied to a visible conflict copy
 //!   first, then the local write lands as the current version (last writer
 //!   wins). Both stay in the file's history.
-//! - **Listings** are cached per folder and invalidated by local changes
-//!   and by the change feed, with [`DIR_TTL`] as a safety net.
+//! - **Listings** are cached per folder and invalidated by local changes,
+//!   by the change feed and by a change of the grants, with [`DIR_TTL`] as a
+//!   safety net.
 //! - Finder metadata (`.DS_Store`, `._*`) stays on this machine
 //!   (`<state>/local`) and never uploads.
 
@@ -29,14 +30,19 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use crate::backend::{Condition, ObjectMeta};
+use crate::acl::Grant;
+use crate::backend::{Condition, MAX_OBJECT, ObjectMeta};
 use crate::cache::BlockCache;
-use crate::drive::{Change, ChangeSink, FOLDER_MARKER, is_internal, is_internal_name};
+use crate::drive::{
+    Change, ChangeSink, FOLDER_MARKER, is_internal, is_internal_name, is_placeholder,
+};
 use crate::feed::{Conflict, Feed, FeedEntry, RemoteListener, conflict_path};
-use crate::path::fold_component;
+use crate::fs::Temp;
+use crate::path::{check_portable, fold_component};
 use crate::stream::Streamer;
 use crate::{Context, Drive, Error, Mode, Result, Session, now_ms};
 
@@ -49,6 +55,13 @@ pub const PIN_TTL: Duration = Duration::from_secs(30);
 /// Quiet time after the last write before a spool uploads (mounts without
 /// a close signal).
 pub const UPLOAD_IDLE: Duration = Duration::from_millis(1500);
+/// How often an upload starts over because the file changed in the store.
+const UPLOAD_TRIES: usize = 8;
+/// How long [`Vfs::upload_idle`] leaves a file alone after its upload failed.
+const UPLOAD_RETRY: Duration = Duration::from_secs(30);
+/// How long [`Vfs::set_context`] waits for pending writes to land before it
+/// changes the view without them.
+const LAND_BEFORE_SWITCH: Duration = Duration::from_secs(5);
 /// How long one file operation served to a mount (a Space's NFS or FUSE
 /// mount, this machine's own) may take before it is answered with an I/O
 /// error. Most operations wait on the store, and with replication on, on
@@ -298,16 +311,65 @@ struct DirSnap {
 #[derive(Debug)]
 struct Dirty {
     spool: PathBuf,
+    /// Who wrote it last: it uploads as them, whoever the filesystem acts as
+    /// by then.
+    by: Context,
     /// The etag the spool was based on (`None`: a new file).
     base_etag: Option<String>,
     /// Bumped by every write; an upload only clears the entry when the
-    /// generation it uploaded is still current.
-    generation: u64,
+    /// generation it uploaded is still current. A write holds a clone from
+    /// before it has the spool's path until its bytes are in.
+    generation: Arc<AtomicU64>,
     last_write: Instant,
-    uploading: bool,
-    /// The last upload failure (kept until the next write retries).
-    error: Option<String>,
+    /// Who keeps the spool from uploading now: an upload of it, or a rename
+    /// or delete of its file. Empty once that is over, also when it was
+    /// given up half way (a caller's timeout, an unmount): the spool then
+    /// uploads again.
+    claim: Weak<()>,
+    /// When the last upload failed (until the next write).
+    failed_at: Option<Instant>,
+    /// Versions of others copied aside for this spool, reported once it is
+    /// stored.
+    lost: Vec<Conflict>,
     mtime_ms: u64,
+}
+
+impl Dirty {
+    fn claimed(&self) -> bool {
+        self.claim.strong_count() > 0
+    }
+
+    /// Whether the spool still is what it was at `generation`, with no write
+    /// under way. New writes are kept out by the lock on the entry.
+    fn is_still(&mut self, generation: u64) -> bool {
+        Arc::get_mut(&mut self.generation).is_some_and(|g| *g.get_mut() == generation)
+    }
+}
+
+/// Unsaved writes kept from uploading ([`Vfs::hold`]) while it exists.
+struct Held {
+    generation: u64,
+    claim: Arc<()>,
+}
+
+/// A write to a spool: until it is dropped, no upload takes the spool for
+/// clean.
+struct Writing {
+    spool: PathBuf,
+    generation: Arc<AtomicU64>,
+}
+
+impl Writing {
+    fn of(d: &Dirty) -> Writing {
+        Writing {
+            spool: d.spool.clone(),
+            generation: d.generation.clone(),
+        }
+    }
+
+    fn done(self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -317,12 +379,22 @@ struct Inodes {
     next: u64,
 }
 
+/// Counts invalidations, so that what was read from the store before one is
+/// not cached after it.
+#[derive(Default)]
+struct Changes {
+    /// Of everything cached.
+    all: u64,
+    /// Of a folder's listing and the files in it.
+    folders: HashMap<String, u64>,
+}
+
 /// The filesystem view of a drive for one session.
 pub struct Vfs {
     drive: Drive,
     ctx: RwLock<Context>,
     cache: Option<Arc<BlockCache>>,
-    streamer: RwLock<(String, Arc<Streamer>)>,
+    streamer: RwLock<Arc<Streamer>>,
     feed: Option<Arc<Feed>>,
     spool_dir: PathBuf,
     local_dir: PathBuf,
@@ -330,6 +402,9 @@ pub struct Vfs {
     dirs: Mutex<HashMap<String, DirSnap>>,
     dir_mtime: Mutex<HashMap<String, u64>>,
     pins: Mutex<HashMap<String, (ObjectMeta, Instant)>>,
+    changes: Mutex<Changes>,
+    /// The live grants what is cached was read under.
+    grants: Mutex<Vec<Grant>>,
     dirty: Mutex<HashMap<String, Dirty>>,
     started_ms: u64,
 }
@@ -381,6 +456,9 @@ fn check_name(name: &str) -> Result<()> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
         return Err(Error::Invalid(format!("name {name:?}")));
     }
+    if cfg!(windows) {
+        check_portable(name)?;
+    }
     if is_internal_name(name) {
         return Err(Error::Invalid(format!("{name}: reserved name")));
     }
@@ -400,8 +478,8 @@ impl Vfs {
     ) -> Result<Arc<Vfs>> {
         let spool_dir = state.join("spool");
         let local_dir = state.join("local");
-        fs::create_dir_all(&spool_dir)?;
-        fs::create_dir_all(&local_dir)?;
+        crate::create_private_dir(&spool_dir)?;
+        crate::create_private_dir(&local_dir)?;
         // Spools of a previous run that never uploaded are kept aside, not
         // silently dropped.
         if let Ok(rd) = fs::read_dir(&spool_dir) {
@@ -430,7 +508,7 @@ impl Vfs {
             drive: drive.clone(),
             ctx: RwLock::new(ctx),
             cache,
-            streamer: RwLock::new((backend.identity(), streamer)),
+            streamer: RwLock::new(streamer),
             feed: feed.clone(),
             spool_dir,
             local_dir,
@@ -438,6 +516,8 @@ impl Vfs {
             dirs: Mutex::new(HashMap::new()),
             dir_mtime: Mutex::new(HashMap::new()),
             pins: Mutex::new(HashMap::new()),
+            changes: Mutex::default(),
+            grants: Mutex::default(),
             dirty: Mutex::new(HashMap::new()),
             started_ms: now_ms(),
         });
@@ -460,47 +540,105 @@ impl Vfs {
 
     /// Acts as `ctx` from now on, without remounting: a Space's volume
     /// becomes its agent's view while a persistent agent runs there, and
-    /// the Space's own view again after. Writes still spooled land first,
-    /// as the principal that made them; directory listings are read again.
+    /// the Space's own view again after. Writes still spooled land first;
+    /// one that can't (refused by the secret scanner, the store away) stays
+    /// spooled and uploads later as the principal that made it, and never
+    /// keeps the old view open. Directory listings are read again.
     pub async fn set_context(&self, ctx: Context) -> Result<()> {
         if self.context() == ctx {
             return Ok(());
         }
-        self.flush_all().await?;
+        match tokio::time::timeout(LAND_BEFORE_SWITCH, self.flush_all()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "a write did not land before the view changed")
+            }
+            Err(_) => tracing::warn!("writes were still uploading when the view changed"),
+        }
         *self.ctx.write().unwrap() = ctx;
-        self.dirs.lock().unwrap().clear();
-        self.pins.lock().unwrap().clear();
-        // Every folder reads as changed, so the guest's kernel lists it again.
+        self.forget_all();
+        Ok(())
+    }
+
+    /// Drops every cached listing and pinned version, and makes every folder
+    /// read as changed, so the guest's kernel lists it again.
+    fn forget_all(&self) {
+        self.forget_cached();
         let now = now_ms();
         let mut m = self.dir_mtime.lock().unwrap();
         for v in m.values_mut() {
             *v = now;
         }
         m.insert(String::new(), now);
-        Ok(())
+    }
+
+    fn forget_cached(&self) {
+        // Counted first: a reader checks the count under the lock of what it
+        // adds to.
+        self.changes.lock().unwrap().all += 1;
+        self.dirs.lock().unwrap().clear();
+        self.pins.lock().unwrap().clear();
+    }
+
+    /// Where the invalidations of `folder` stand.
+    fn stamp(&self, folder: &str) -> (u64, u64) {
+        let c = self.changes.lock().unwrap();
+        (c.all, c.folders.get(folder).copied().unwrap_or(0))
+    }
+
+    /// Forgets what was cached under other grants: an access that was
+    /// revoked, or ran out, ends at once, and a new one shows.
+    fn follow_grants(&self) {
+        if self.context().principal == crate::Principal::User {
+            return;
+        }
+        let live = self.drive.live_grants();
+        let mut seen = self.grants.lock().unwrap();
+        if *seen != live {
+            *seen = live;
+            self.forget_all();
+        }
+    }
+
+    /// Whether the principal this filesystem acts as has `want` on `key`:
+    /// unsaved writes may be another's, or older than a revoked grant.
+    fn may(&self, key: &str, want: Mode) -> bool {
+        let session = self.session();
+        session.context().principal == crate::Principal::User
+            || matches!(session.mode(key), Ok(Some(m)) if m.allows(want))
     }
 
     /// The streamer for the drive's current backend (rebuilt after a
-    /// storage switch).
+    /// storage switch, and after new keys for the same bucket: the old ones
+    /// may be revoked).
     pub fn streamer(&self) -> Arc<Streamer> {
         let backend = self.drive.backend();
-        let id = backend.identity();
         {
             let s = self.streamer.read().unwrap();
-            if s.0 == id {
-                return s.1.clone();
+            if Arc::ptr_eq(s.backend(), &backend) {
+                return s.clone();
             }
         }
         let st = Arc::new(Streamer::new(backend, self.cache.clone()));
-        *self.streamer.write().unwrap() = (id, st.clone());
-        self.dirs.lock().unwrap().clear();
-        self.pins.lock().unwrap().clear();
+        *self.streamer.write().unwrap() = st.clone();
+        self.forget_cached();
         st
     }
 
     fn invalidate_key(&self, key: &str) {
         let parent = parent_of(key);
         let now = now_ms();
+        {
+            let mut c = self.changes.lock().unwrap();
+            let mut p = parent.clone();
+            loop {
+                *c.folders.entry(p.clone()).or_default() += 1;
+                if p.is_empty() {
+                    break;
+                }
+                p = parent_of(&p);
+            }
+        }
         {
             let mut dirs = self.dirs.lock().unwrap();
             dirs.remove(&parent);
@@ -598,11 +736,13 @@ impl Vfs {
     async fn snapshot(&self, folder: &str) -> Result<DirSnap> {
         // Touch the streamer so a backend switch clears stale listings.
         let _ = self.streamer();
+        self.follow_grants();
         if let Some(s) = self.dirs.lock().unwrap().get(folder)
             && s.at.elapsed() < DIR_TTL
         {
             return Ok(s.clone());
         }
+        let stamp = self.stamp(folder);
         let entries = self.session().ls(folder).await?;
         let mut snap = DirSnap {
             files: BTreeMap::new(),
@@ -628,10 +768,11 @@ impl Vfs {
                 );
             }
         }
-        self.dirs
-            .lock()
-            .unwrap()
-            .insert(folder.to_string(), snap.clone());
+        let mut dirs = self.dirs.lock().unwrap();
+        if self.stamp(folder) == stamp {
+            dirs.insert(folder.to_string(), snap.clone());
+        }
+        drop(dirs);
         Ok(snap)
     }
 
@@ -651,7 +792,11 @@ impl Vfs {
         }
     }
 
+    /// Size and time of `key`'s unsaved writes, if there are any to see.
     fn dirty_attr(&self, key: &str) -> Option<(u64, u64)> {
+        if !self.dirty.lock().unwrap().contains_key(key) || !self.may(key, Mode::Read) {
+            return None;
+        }
         let d = self.dirty.lock().unwrap();
         let x = d.get(key)?;
         let size = fs::metadata(&x.spool).map(|m| m.len()).unwrap_or(0);
@@ -822,16 +967,20 @@ impl Vfs {
     }
 
     async fn pin(&self, key: &str) -> Result<ObjectMeta> {
+        self.follow_grants();
         if let Some((m, at)) = self.pins.lock().unwrap().get(key)
             && at.elapsed() < PIN_TTL
         {
             return Ok(m.clone());
         }
+        let parent = parent_of(key);
+        let stamp = self.stamp(&parent);
         let m = self.session().open(key, None).await?;
-        self.pins
-            .lock()
-            .unwrap()
-            .insert(key.to_string(), (m.clone(), Instant::now()));
+        let mut pins = self.pins.lock().unwrap();
+        if self.stamp(&parent) == stamp {
+            pins.insert(key.to_string(), (m.clone(), Instant::now()));
+        }
+        drop(pins);
         Ok(m)
     }
 
@@ -842,15 +991,17 @@ impl Vfs {
         if n.is_dir {
             return Err(Error::Invalid(format!("{} is a folder", n.key)));
         }
-        let spool = self
-            .dirty
-            .lock()
-            .unwrap()
-            .get(&n.key)
-            .map(|d| d.spool.clone());
-        let local = local_only(name_of(&n.key)).then(|| self.local_path(&n.key));
-        if let Some(path) = spool.or(local) {
-            return tokio::task::spawn_blocking(move || read_file_range(&path, offset, len))
+        // Opened under the lock: an upload that ends removes the spool.
+        let spool = match self.dirty.lock().unwrap().get(&n.key) {
+            Some(_) if !self.may(&n.key, Mode::Read) => {
+                return Err(Error::Forbidden(format!("{} is not readable here", n.key)));
+            }
+            Some(d) => Some(File::open(&d.spool)?),
+            None if local_only(name_of(&n.key)) => Some(File::open(self.local_path(&n.key))?),
+            None => None,
+        };
+        if let Some(file) = spool {
+            return tokio::task::spawn_blocking(move || read_file_range(&file, offset, len))
                 .await
                 .map_err(|e| Error::Backend(e.to_string()))?;
         }
@@ -859,73 +1010,84 @@ impl Vfs {
             .streamer()
             .read(&n.key, &m.version, m.size, offset, len)
             .await?;
-        let eof = offset + bytes.len() as u64 >= m.size;
+        let eof = offset.saturating_add(bytes.len() as u64) >= m.size;
         Ok((bytes, eof))
     }
 
-    /// Makes sure `key` has a spool, copying the current content in unless
-    /// `truncate` (the caller replaces it anyway).
-    async fn ensure_dirty(&self, key: &str, truncate: bool) -> Result<()> {
+    /// The spool of `key`, for one write: made when there is none, with the
+    /// current content copied in unless `truncate` (the caller replaces it
+    /// anyway).
+    async fn ensure_dirty(&self, key: &str, truncate: bool) -> Result<Writing> {
+        let session = self.session();
+        session
+            .mode(key)?
+            .filter(|m| *m == Mode::ReadWrite)
+            .ok_or_else(|| Error::Forbidden(format!("{key} is read-only here")))?;
         if let Some(d) = self.dirty.lock().unwrap().get_mut(key) {
             if truncate {
                 File::create(&d.spool)?;
             }
-            return Ok(());
+            d.by = session.context().clone();
+            return Ok(Writing::of(d));
         }
         let name = name_of(key).to_string();
         check_name(&name)?;
-        self.session()
-            .mode(key)?
-            .filter(|m| *m == Mode::ReadWrite)
-            .ok_or_else(|| Error::Forbidden(format!("{key} is read-only here")))?;
-        let spool = self.spool_dir.join(crate::new_id());
-        let existing = self.session().drive().backend().head(key).await?;
+        let spool = Temp(self.spool_dir.join(crate::new_id()));
+        let mut base = session.drive().backend().head(key).await?;
         {
-            let mut f = File::create(&spool)?;
-            if existing.is_some() && !truncate {
+            let mut f = File::create(&spool.0)?;
+            if base.is_some() && !truncate {
                 // Copy the current content in, a chunk at a time.
-                let meta = self.session().open(key, None).await?;
+                let meta = session.open(key, None).await?;
                 let st = self.streamer();
                 let mut off = 0;
                 while off < meta.size {
                     let chunk = st.read(key, &meta.version, meta.size, off, 8 << 20).await?;
                     if chunk.is_empty() {
-                        break;
+                        // Going on would save the file without its end.
+                        return Err(Error::Backend(format!(
+                            "{key}: only {off} of {} bytes could be read",
+                            meta.size
+                        )));
                     }
                     f.write_all(&chunk)?;
                     off += chunk.len() as u64;
                 }
+                base = Some(meta);
             }
         }
         let mut d = self.dirty.lock().unwrap();
         // Another writer may have raced us; keep theirs.
-        if d.contains_key(key) {
-            let _ = fs::remove_file(&spool);
-            return Ok(());
+        if let Some(d) = d.get_mut(key) {
+            if truncate {
+                File::create(&d.spool)?;
+            }
+            d.by = session.context().clone();
+            return Ok(Writing::of(d));
         }
-        d.insert(
-            key.to_string(),
-            Dirty {
-                spool,
-                base_etag: existing.map(|m| m.etag),
-                generation: 0,
-                last_write: Instant::now(),
-                uploading: false,
-                error: None,
-                mtime_ms: now_ms(),
-            },
-        );
-        Ok(())
+        let made = Dirty {
+            spool: spool.keep(),
+            by: session.context().clone(),
+            base_etag: base.map(|m| m.etag),
+            generation: Arc::default(),
+            last_write: Instant::now(),
+            claim: Weak::new(),
+            failed_at: None,
+            lost: vec![],
+            mtime_ms: now_ms(),
+        };
+        let writing = Writing::of(&made);
+        d.insert(key.to_string(), made);
+        Ok(writing)
     }
 
     fn touch_dirty(&self, key: &str) {
         let size = {
             let mut d = self.dirty.lock().unwrap();
             let Some(x) = d.get_mut(key) else { return };
-            x.generation += 1;
             x.last_write = Instant::now();
             x.mtime_ms = now_ms();
-            x.error = None;
+            x.failed_at = None;
             fs::metadata(&x.spool).map(|m| m.len()).unwrap_or(0)
         };
         if let Some(f) = &self.feed {
@@ -948,8 +1110,11 @@ impl Vfs {
             File::create(&path)?;
             return self.attr_of(&key, false).await;
         }
-        self.ensure_dirty(&key, true).await?;
+        // Refused here, not at the upload, when the caller has gone.
+        self.session().check_new_name(&key).await?;
+        let writing = self.ensure_dirty(&key, true).await?;
         self.touch_dirty(&key);
+        writing.done();
         self.attr_of(&key, false).await
     }
 
@@ -959,35 +1124,41 @@ impl Vfs {
         if n.is_dir {
             return Err(Error::Invalid(format!("{} is a folder", n.key)));
         }
-        let path = if local_only(name_of(&n.key)) {
+        check_size(offset.checked_add(data.len() as u64))?;
+        let (path, writing) = if local_only(name_of(&n.key)) {
             let p = self.local_path(&n.key);
             if let Some(d) = p.parent() {
                 fs::create_dir_all(d)?;
             }
-            p
+            (p, None)
         } else {
-            self.ensure_dirty(&n.key, false).await?;
-            self.dirty
-                .lock()
-                .unwrap()
-                .get(&n.key)
-                .map(|d| d.spool.clone())
-                .ok_or_else(|| Error::NotFound(n.key.clone()))?
+            let w = self.ensure_dirty(&n.key, false).await?;
+            (w.spool.clone(), Some(w))
         };
         let data = data.to_vec();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let f = OpenOptions::new()
-                .create(true)
+                .create(writing.is_none())
                 .truncate(false)
                 .write(true)
                 .open(&path)?;
-            write_at(&f, &data, offset)?;
-            Ok(())
+            let written = write_at(&f, &data, offset);
+            // Here, not in the caller, who may have given up on it. What a
+            // failed write did put in the file counts too.
+            if let Some(w) = writing {
+                w.done();
+            }
+            Ok(written?)
         })
         .await
         .map_err(|e| Error::Backend(e.to_string()))??;
-        self.touch_dirty(&n.key);
-        self.attr_of(&n.key, false).await
+        self.written(ino).await
+    }
+
+    /// After a write to `ino`, under the name it has by now.
+    async fn written(&self, ino: u64) -> Result<Attr> {
+        self.touch_dirty(&self.key_of(ino)?);
+        self.getattr(ino).await
     }
 
     /// Sets the size (truncate or extend with zeros).
@@ -996,20 +1167,18 @@ impl Vfs {
         if n.is_dir {
             return Err(Error::Invalid(format!("{} is a folder", n.key)));
         }
-        let path = if local_only(name_of(&n.key)) {
-            self.local_path(&n.key)
+        check_size(Some(size))?;
+        let (path, writing) = if local_only(name_of(&n.key)) {
+            (self.local_path(&n.key), None)
         } else {
-            self.ensure_dirty(&n.key, size == 0).await?;
-            self.dirty
-                .lock()
-                .unwrap()
-                .get(&n.key)
-                .map(|d| d.spool.clone())
-                .ok_or_else(|| Error::NotFound(n.key.clone()))?
+            let w = self.ensure_dirty(&n.key, size == 0).await?;
+            (w.spool.clone(), Some(w))
         };
         OpenOptions::new().write(true).open(&path)?.set_len(size)?;
-        self.touch_dirty(&n.key);
-        self.attr_of(&n.key, false).await
+        if let Some(w) = writing {
+            w.done();
+        }
+        self.written(ino).await
     }
 
     /// Makes a folder.
@@ -1033,7 +1202,7 @@ impl Vfs {
                 .lock()
                 .unwrap()
                 .get(key)
-                .is_some_and(|d| d.uploading)
+                .is_some_and(Dirty::claimed)
             {
                 return;
             }
@@ -1051,21 +1220,57 @@ impl Vfs {
             return Ok(());
         }
         self.settle(&key).await;
-        let pending = self.dirty.lock().unwrap().remove(&key);
-        if let Some(d) = &pending {
-            let _ = fs::remove_file(&d.spool);
-            if let Some(f) = &self.feed {
-                f.set_pending(&key, None);
-            }
-        }
-        match self.session().delete(&key, Condition::None).await {
-            Ok(()) => Ok(()),
+        // What was not uploaded yet is held back now, and dropped once the
+        // file is gone.
+        let held = self.hold(&key)?;
+        let deleted = match self.session().delete(&key, Condition::None).await {
             // Only ever existed here.
-            Err(Error::NotFound(_)) if pending.is_some() => {
+            Err(Error::NotFound(_)) if held.is_some() => {
                 self.invalidate_key(&key);
                 Ok(())
             }
-            Err(e) => Err(e),
+            r => r,
+        };
+        if let Some(held) = held {
+            self.release(&key, held, deleted.is_ok());
+        }
+        deleted
+    }
+
+    /// Keeps `key`'s unsaved writes, if there are any, from uploading until
+    /// [`Vfs::release`], or until what is returned is dropped.
+    fn hold(&self, key: &str) -> Result<Option<Held>> {
+        match self.dirty.lock().unwrap().get_mut(key) {
+            Some(x) if x.claimed() => Err(Error::Backend(format!("{key} is still uploading"))),
+            Some(x) => {
+                let claim = Arc::new(());
+                x.claim = Arc::downgrade(&claim);
+                Ok(Some(Held {
+                    generation: x.generation.load(Ordering::SeqCst),
+                    claim,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Lets go of what [`Vfs::hold`] held: dropped with the file it was for
+    /// (`gone`), or left to upload. What was written since then is a file made
+    /// again under that name, and stays.
+    fn release(&self, key: &str, held: Held, gone: bool) {
+        let Held { generation, claim } = held;
+        let mut d = self.dirty.lock().unwrap();
+        drop(claim);
+        let Some(x) = d.get_mut(key) else { return };
+        if !gone || !x.is_still(generation) {
+            return;
+        }
+        if let Some(x) = d.remove(key) {
+            let _ = fs::remove_file(x.spool);
+        }
+        drop(d);
+        if let Some(f) = &self.feed {
+            f.set_pending(key, None);
         }
     }
 
@@ -1111,6 +1316,9 @@ impl Vfs {
         check_name(to)?;
         let src = format!("{}{from}", fp.key);
         let dst = format!("{}{to}", tp.key);
+        if local_only(from) && !local_only(to) {
+            return self.rename_out_of_local(&src, &dst, mode).await;
+        }
         if local_only(from) || local_only(to) {
             let (a, b) = (self.local_path(&src), self.local_path(&dst));
             if let Some(d) = b.parent() {
@@ -1127,6 +1335,7 @@ impl Vfs {
                     fs::remove_file(a)?;
                 }
             }
+            self.move_inodes(&src, &dst);
             return Ok(());
         }
         if src == dst {
@@ -1145,6 +1354,7 @@ impl Vfs {
         // Before anything changes, here or in the store.
         let session = self.session();
         session.require_write_all([src.as_str(), dst.as_str()], "move")?;
+        session.check_new_name(&dst).await?;
         self.settle(&src).await;
         self.settle(&dst).await;
         let backend = session.drive().backend();
@@ -1164,24 +1374,69 @@ impl Vfs {
             self.invalidate_key(&format!("{dst}/"));
             moved?;
         }
-        // Keep inode numbers: the moved node (and its children) now name
-        // the new keys.
+        self.move_inodes(&src, &dst);
+        Ok(())
+    }
+
+    /// Stores a file kept on this machine only under a name the drive holds:
+    /// a tool that writes a temporary file and renames it (`rsync` writes
+    /// `__init__.py` as `.__init__.py.XXXXXX`) makes a real one that way.
+    /// The local file goes once the new one is stored.
+    async fn rename_out_of_local(&self, src: &str, dst: &str, mode: RenameMode) -> Result<()> {
+        let local = self.local_path(src);
+        if !fs::metadata(&local).is_ok_and(|m| m.is_file()) {
+            return Err(Error::NotFound(src.to_string()));
+        }
+        if is_internal(dst) {
+            return Err(Error::Invalid(format!("{src} -> {dst}: reserved name")));
+        }
+        let session = self.session();
+        session.require_write_all([dst], "move")?;
+        session.check_new_name(dst).await?;
+        self.settle(dst).await;
+        self.check_target(src, dst, true, mode).await?;
+        // Unsaved writes to the file it replaces go with that file.
+        let held = self.hold(dst)?;
+        let cond = match mode {
+            RenameMode::Replace => Condition::None,
+            RenameMode::NoReplace => Condition::IfNoneMatch,
+        };
+        let stored = session.write_file(dst, &local, cond).await;
+        if let Some(held) = held {
+            self.release(dst, held, stored.is_ok());
+        }
+        let meta = stored?;
+        fs::remove_file(&local)?;
+        if let Some(f) = &self.feed {
+            f.event("upload_done", dst, "", meta.size, &meta.version, "");
+        }
+        self.invalidate_key(dst);
+        self.move_inodes(src, dst);
+        Ok(())
+    }
+
+    /// Keeps inode numbers over a rename: the moved node (and its children)
+    /// now name the new keys. The number of a file it replaced names nothing
+    /// from here on: through it, a program that still has that file open
+    /// would write into the new one.
+    fn move_inodes(&self, src: &str, dst: &str) {
         let mut ix = self.inodes.lock().unwrap();
         let moves: Vec<(String, u64)> = ix
             .by_key
             .iter()
-            .filter(|(k, _)| **k == src || k.starts_with(&format!("{src}/")))
+            .filter(|(k, _)| *k == src || k.starts_with(&format!("{src}/")))
             .map(|(k, i)| (k.clone(), *i))
             .collect();
         for (old, ino) in moves {
             let new = format!("{dst}{}", &old[src.len()..]);
             ix.by_key.remove(&old);
-            ix.by_key.insert(new.clone(), ino);
+            if let Some(replaced) = ix.by_key.insert(new.clone(), ino) {
+                ix.by_ino.remove(&replaced);
+            }
             if let Some(n) = ix.by_ino.get_mut(&ino) {
                 n.key = new;
             }
         }
-        Ok(())
     }
 
     /// Every object a rename of folder `src` moves, with its new key.
@@ -1190,7 +1445,7 @@ impl Vfs {
         session: &Session,
         src: &str,
         dst: &str,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<(ObjectMeta, String)>> {
         let folder = format!("{src}/");
         // Files written here and not uploaded yet move with the rest.
         let unsaved: Vec<String> = {
@@ -1204,11 +1459,14 @@ impl Vfs {
             self.flush(&key).await?;
         }
         let objects = session.drive().backend().list(&folder).await?;
-        let moves: Vec<(String, String)> = objects
+        let moves: Vec<(ObjectMeta, String)> = objects
             .into_iter()
             .map(|m| {
-                let target = format!("{dst}/{}", &m.key[folder.len()..]);
-                (m.key, target)
+                let mut target = format!("{dst}/{}", &m.key[folder.len()..]);
+                if is_placeholder(&m.key) {
+                    target.push_str(FOLDER_MARKER);
+                }
+                (m, target)
             })
             .collect();
         if moves.is_empty() {
@@ -1217,12 +1475,13 @@ impl Vfs {
         // Before anything moves: a read-only folder inside, on either
         // side, or one of the drive's own files keeps it all in place.
         session.require_write_all(
-            moves.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]),
+            moves.iter().flat_map(|(a, b)| [a.key.as_str(), b.as_str()]),
             "move",
         )?;
-        if let Some((key, _)) = moves
+        if let Some(key) = moves
             .iter()
-            .find(|(key, _)| is_internal(key.strip_suffix(FOLDER_MARKER).unwrap_or(key)))
+            .map(|(m, _)| &m.key)
+            .find(|key| is_internal(key.strip_suffix(FOLDER_MARKER).unwrap_or(key)))
         {
             return Err(Error::Invalid(format!("{key}: reserved name")));
         }
@@ -1274,7 +1533,7 @@ impl Vfs {
                 return Err(Error::Precondition(format!("{dst} is a file")));
             }
             let marker = format!("{folder}{FOLDER_MARKER}");
-            if unsaved_inside || inside.iter().any(|k| *k != marker) {
+            if unsaved_inside || inside.iter().any(|k| *k != marker && *k != folder) {
                 return Err(Error::Precondition(format!("{folder} is not empty")));
             }
         }
@@ -1292,34 +1551,18 @@ impl Vfs {
     ) -> Result<()> {
         // Unsaved writes to the file being replaced must not upload over
         // the new one: held back now, and dropped once it is there.
-        let held = match self.dirty.lock().unwrap().get_mut(dst) {
-            Some(_) if mode == RenameMode::NoReplace => return Err(exists(dst)),
-            Some(x) if x.uploading => {
-                return Err(Error::Backend(format!("{dst} is still uploading")));
-            }
-            Some(x) => {
-                x.uploading = true;
-                true
-            }
-            None => false,
-        };
-        let moves = [(src.to_string(), dst.to_string())];
+        if mode == RenameMode::NoReplace && self.dirty.lock().unwrap().contains_key(dst) {
+            return Err(exists(dst));
+        }
+        let there = session.drive().backend().head(src).await?;
+        let there = there.ok_or_else(|| Error::NotFound(src.to_string()))?;
+        let held = self.hold(dst)?;
+        let moves = [(there, dst.to_string())];
         let moved = self
             .move_objects(session, &moves, mode, replaces, None)
             .await;
-        if held {
-            let mut d = self.dirty.lock().unwrap();
-            if moved.is_err() {
-                if let Some(x) = d.get_mut(dst) {
-                    x.uploading = false;
-                }
-            } else if let Some(x) = d.remove(dst) {
-                let _ = fs::remove_file(x.spool);
-                drop(d);
-                if let Some(f) = &self.feed {
-                    f.set_pending(dst, None);
-                }
-            }
+        if let Some(held) = held {
+            self.release(dst, held, moved.is_ok());
         }
         self.invalidate_key(src);
         self.invalidate_key(dst);
@@ -1332,7 +1575,7 @@ impl Vfs {
         session: &Session,
         src: &str,
         dst: &str,
-        moves: &[(String, String)],
+        moves: &[(ObjectMeta, String)],
         mode: RenameMode,
     ) -> Result<()> {
         let claim = match mode {
@@ -1386,26 +1629,27 @@ impl Vfs {
         Err(free)
     }
 
-    /// Copies every object to its new key, then deletes the old ones. A
+    /// Copies every object to its new key, then deletes the old ones, but
+    /// not one that was written again meanwhile ([`Session::delete_moved`]). A
     /// failure before the first delete takes the copies back, unless they
     /// replaced something (`replaces`), and `claim`, the new folder's marker
     /// when it is there already (see [`Vfs::claim_target`]).
     async fn move_objects(
         &self,
         session: &Session,
-        moves: &[(String, String)],
+        moves: &[(ObjectMeta, String)],
         mode: RenameMode,
         replaces: bool,
         claim: Option<(String, Condition)>,
     ) -> Result<()> {
         let backend = session.drive().backend();
-        let is_marker = |key: &str| name_of(key) == FOLDER_MARKER;
+        let is_marker = |key: &str| name_of(key) == FOLDER_MARKER || is_placeholder(key);
         let mut made: Vec<(&str, Condition)> = vec![];
         if let Some((marker, cond)) = &claim {
             made.push((marker, cond.clone()));
         }
         let mut failed = None;
-        for (key, target) in moves {
+        for (ObjectMeta { key, .. }, target) in moves {
             if claim.as_ref().is_some_and(|(marker, _)| marker == target) {
                 continue;
             }
@@ -1441,7 +1685,7 @@ impl Vfs {
             }
         }
         if failed.is_none() {
-            for (i, (key, target)) in moves.iter().enumerate() {
+            for (i, (ObjectMeta { key, etag, .. }, target)) in moves.iter().enumerate() {
                 // Gone already where both names are one file.
                 if same_file(key, target) && backend.head(key).await?.is_none_or(|m| m.key != *key)
                 {
@@ -1451,10 +1695,10 @@ impl Vfs {
                     let _ = backend.delete(key, Condition::None).await;
                     Ok(())
                 } else {
-                    session.delete(key, Condition::None).await
+                    session.delete_moved(key, etag).await
                 };
                 match deleted {
-                    Ok(()) | Err(Error::NotFound(_)) => {}
+                    Ok(()) => {}
                     Err(e) if i == 0 => {
                         failed = Some(e);
                         break;
@@ -1486,34 +1730,36 @@ impl Vfs {
     /// that, so after a failure (a secret in the file, a full disk) `src` is
     /// in the store as it was and still pending with its content.
     async fn rename_spooled(&self, src: &str, dst: &str, mode: RenameMode) -> Result<bool> {
-        let (spool, generation, held) = {
+        let (spool, base, generation, claim) = {
             let mut d = self.dirty.lock().unwrap();
             let Some(x) = d.get(src) else {
                 return Ok(false);
             };
-            let (spool, generation) = (x.spool.clone(), x.generation);
+            let (spool, base) = (x.spool.clone(), x.base_etag.clone());
+            let generation = x.generation.load(Ordering::SeqCst);
             if mode == RenameMode::NoReplace && d.contains_key(dst) {
                 return Err(exists(dst));
             }
-            let held: Vec<&str> = [src, dst]
+            if let Some(k) = [src, dst]
                 .into_iter()
-                .filter(|k| d.contains_key(*k))
-                .collect();
-            if let Some(k) = held.iter().find(|k| d[**k].uploading) {
+                .find(|k| d.get(*k).is_some_and(Dirty::claimed))
+            {
                 return Err(Error::Backend(format!("{k} is still uploading")));
             }
-            for k in &held {
-                if let Some(x) = d.get_mut(*k) {
-                    x.uploading = true;
+            let claim = Arc::new(());
+            for k in [src, dst] {
+                if let Some(x) = d.get_mut(k) {
+                    x.claim = Arc::downgrade(&claim);
                 }
             }
-            (spool, generation, held)
+            (spool, base, generation, claim)
         };
         let session = self.session();
         let delete_src = || async {
-            match session.delete(src, Condition::None).await {
-                Ok(()) | Err(Error::NotFound(_)) => Ok(()),
-                Err(e) => Err(e),
+            match &base {
+                Some(etag) => session.delete_moved(src, etag).await,
+                // New here, so what the store has is another writer's.
+                None => Ok(()),
             }
         };
         if let Some(f) = &self.feed {
@@ -1549,14 +1795,10 @@ impl Vfs {
         }
         .await;
         let mut d = self.dirty.lock().unwrap();
+        drop(claim);
         let meta = match stored {
             Ok(meta) => meta,
             Err(e) => {
-                for k in held {
-                    if let Some(x) = d.get_mut(k) {
-                        x.uploading = false;
-                    }
-                }
                 drop(d);
                 if let Some(f) = &self.feed {
                     f.event("upload_failed", dst, "", 0, "", &e.to_string());
@@ -1572,12 +1814,11 @@ impl Vfs {
         }
         let mut pending = None;
         if let Some(mut x) = d.remove(src) {
-            if x.generation == generation {
+            if x.is_still(generation) {
                 let _ = fs::remove_file(x.spool);
             } else {
                 // Written again during the upload: the rest follows as
                 // `dst`, or stays when a new file took that name since.
-                x.uploading = false;
                 if d.contains_key(dst) {
                     d.insert(src.to_string(), x);
                 } else {
@@ -1600,39 +1841,33 @@ impl Vfs {
 
     /// Uploads `key`'s spool now (a close or an fsync). No-op when clean.
     pub async fn flush(&self, key: &str) -> Result<()> {
-        let job = {
-            let mut d = self.dirty.lock().unwrap();
-            match d.get_mut(key) {
-                Some(x) if !x.uploading => {
-                    x.uploading = true;
-                    Some((x.spool.clone(), x.base_etag.clone(), x.generation))
+        let deadline = Instant::now() + FLUSH_DEADLINE;
+        let (spool, by, base, generation, claim) = loop {
+            match self.dirty.lock().unwrap().get_mut(key) {
+                Some(x) if !x.claimed() => {
+                    let claim = Arc::new(());
+                    x.claim = Arc::downgrade(&claim);
+                    let generation = x.generation.load(Ordering::SeqCst);
+                    let base = x.base_etag.clone();
+                    break (x.spool.clone(), x.by.clone(), base, generation, claim);
                 }
-                // Already on its way: wait for it below.
-                Some(_) => None,
+                // On its way already. Wait for that upload; whatever it
+                // leaves behind (it failed, or there is more by now) is
+                // uploaded here.
+                Some(_) => {}
                 None => return Ok(()),
             }
-        };
-        let Some((spool, base, generation)) = job else {
-            // Wait (bounded) for the running upload.
-            for _ in 0..600 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                if !self
-                    .dirty
-                    .lock()
-                    .unwrap()
-                    .get(key)
-                    .is_some_and(|x| x.uploading)
-                {
-                    break;
-                }
+            if Instant::now() >= deadline {
+                return Err(Error::Backend(format!("{key} is still uploading")));
             }
-            return Ok(());
+            tokio::time::sleep(Duration::from_millis(100)).await;
         };
-        let r = self.upload(key, &spool, base.as_deref()).await;
+        let r = self.upload(key, &spool, by, base.as_deref()).await;
         let mut d = self.dirty.lock().unwrap();
+        drop(claim);
         match r {
             Ok(meta) => {
-                let clean = d.get(key).is_some_and(|x| x.generation == generation);
+                let clean = d.get_mut(key).is_some_and(|x| x.is_still(generation));
                 if clean {
                     if let Some(x) = d.remove(key) {
                         let _ = fs::remove_file(x.spool);
@@ -1643,7 +1878,6 @@ impl Vfs {
                 } else if let Some(x) = d.get_mut(key) {
                     // Written again during the upload: base the next upload
                     // on what just landed.
-                    x.uploading = false;
                     x.base_etag = Some(meta.etag.clone());
                 }
                 drop(d);
@@ -1652,8 +1886,7 @@ impl Vfs {
             }
             Err(e) => {
                 if let Some(x) = d.get_mut(key) {
-                    x.uploading = false;
-                    x.error = Some(e.to_string());
+                    x.failed_at = Some(Instant::now());
                 }
                 drop(d);
                 if let Some(f) = &self.feed {
@@ -1664,47 +1897,76 @@ impl Vfs {
         }
     }
 
-    async fn upload(&self, key: &str, spool: &Path, base: Option<&str>) -> Result<ObjectMeta> {
-        let session = self.session();
+    async fn upload(
+        &self,
+        key: &str,
+        spool: &Path,
+        by: Context,
+        base: Option<&str>,
+    ) -> Result<ObjectMeta> {
+        let session = self.drive.session(by);
         let backend = session.drive().backend();
         let size = fs::metadata(spool).map(|m| m.len()).unwrap_or(0);
         if let Some(f) = &self.feed {
             f.event("upload_started", key, "", size, "", "");
         }
-        let current = backend.head(key).await?;
-        // Changed in the store since this spool was based on it: keep the
-        // store's version visibly, then land ours (last writer wins).
-        if let Some(cur) = &current
-            && base != Some(cur.etag.as_str())
-        {
-            let feed = self.feed.as_ref();
-            let other = feed
-                .and_then(|f| f.last_writer(key))
-                .unwrap_or_else(|| "another device".into());
-            let other_name = feed.map(|f| f.device_name(&other)).unwrap_or(other.clone());
-            let copy = conflict_path(key, &other_name, now_ms());
-            session.copy(key, &copy).await?;
-            let me = feed.map(|f| f.device().id.clone()).unwrap_or_default();
-            let meta = session.write_file(key, spool, Condition::None).await?;
+        let feed = self.feed.as_ref();
+        let mut base = base.map(str::to_string);
+        for _ in 0..UPLOAD_TRIES {
+            let current = backend.head(key).await?;
+            // Changed in the store since this spool was based on it: keep the
+            // store's version visibly, then land ours (last writer wins).
+            if let Some(cur) = &current
+                && base.as_ref() != Some(&cur.etag)
+            {
+                let other = feed
+                    .and_then(|f| f.last_writer(key))
+                    .unwrap_or_else(|| "another device".into());
+                let other_name = feed.map(|f| f.device_name(&other)).unwrap_or(other.clone());
+                let copy = conflict_path(key, &other_name, now_ms());
+                session.copy(key, &copy).await?;
+                base = Some(cur.etag.clone());
+                // Kept with the spool: when the write below fails, the next
+                // try must not copy the same version again.
+                if let Some(x) = self.dirty.lock().unwrap().get_mut(key) {
+                    x.base_etag = base.clone();
+                    x.lost.push(Conflict {
+                        path: key.to_string(),
+                        conflict_path: copy,
+                        winner_device: feed.map(|f| f.device().id.clone()).unwrap_or_default(),
+                        loser_device: other,
+                        winner_version: String::new(),
+                        loser_version: cur.version.clone(),
+                        ts_ms: now_ms(),
+                    });
+                }
+            }
+            // Only over what was looked at: a write that lands from now on
+            // is a conflict too.
+            let cond = match current {
+                _ if backend.keeps_both() => Condition::None,
+                Some(cur) => Condition::IfMatch(cur.etag),
+                None => Condition::IfNoneMatch,
+            };
+            let meta = match session.write_file(key, spool, cond).await {
+                Err(Error::Precondition(_)) => continue,
+                r => r?,
+            };
+            let lost = match self.dirty.lock().unwrap().get_mut(key) {
+                Some(x) => std::mem::take(&mut x.lost),
+                None => vec![],
+            };
             if let Some(f) = feed {
-                f.conflict(Conflict {
-                    path: key.to_string(),
-                    conflict_path: copy,
-                    winner_device: me,
-                    loser_device: other,
-                    winner_version: meta.version.clone(),
-                    loser_version: cur.version.clone(),
-                    ts_ms: now_ms(),
-                });
-                f.event("upload_done", key, "", meta.size, &meta.version, "conflict");
+                let detail = if lost.is_empty() { "" } else { "conflict" };
+                for mut c in lost {
+                    c.winner_version = meta.version.clone();
+                    f.conflict(c);
+                }
+                f.event("upload_done", key, "", meta.size, &meta.version, detail);
             }
             return Ok(meta);
         }
-        let meta = session.write_file(key, spool, Condition::None).await?;
-        if let Some(f) = &self.feed {
-            f.event("upload_done", key, "", meta.size, &meta.version, "");
-        }
-        Ok(meta)
+        Err(Error::Backend(format!("{key} keeps changing in the store")))
     }
 
     /// Uploads every spool idle for [`UPLOAD_IDLE`] (call on a timer from
@@ -1716,9 +1978,9 @@ impl Vfs {
             .unwrap()
             .iter()
             .filter(|(_, d)| {
-                !d.uploading
+                !d.claimed()
                     && d.last_write.elapsed() >= UPLOAD_IDLE
-                    && (d.error.is_none() || d.last_write.elapsed() >= UPLOAD_IDLE * 20)
+                    && d.failed_at.is_none_or(|t| t.elapsed() >= UPLOAD_RETRY)
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -1772,8 +2034,15 @@ fn mtime_ms(m: &fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
-fn read_file_range(path: &Path, offset: u64, len: u64) -> Result<(Vec<u8>, bool)> {
-    let f = File::open(path)?;
+/// Refuses a file that would end at `end` (`None`: past any number).
+fn check_size(end: Option<u64>) -> Result<()> {
+    match end {
+        Some(end) if end <= MAX_OBJECT => Ok(()),
+        _ => Err(Error::Invalid("larger than a file can be".into())),
+    }
+}
+
+fn read_file_range(f: &File, offset: u64, len: u64) -> Result<(Vec<u8>, bool)> {
     let size = f.metadata()?.len();
     if offset >= size {
         return Ok((vec![], true));
@@ -1782,7 +2051,7 @@ fn read_file_range(path: &Path, offset: u64, len: u64) -> Result<(Vec<u8>, bool)
     let mut buf = vec![0u8; want];
     let mut done = 0;
     while done < want {
-        let n = read_at(&f, &mut buf[done..], offset + done as u64)?;
+        let n = read_at(f, &mut buf[done..], offset + done as u64)?;
         if n == 0 {
             break;
         }
@@ -1819,8 +2088,10 @@ fn write_at(f: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::Backend as _;
     use crate::feed::DeviceId;
     use crate::fs::FsBackend;
+    use crate::shelf::Shelf;
 
     fn home(dir: &Path, name: &str, data: &Path) -> (Drive, Arc<Feed>, Arc<Vfs>) {
         let state = dir.join(name);
@@ -1902,6 +2173,126 @@ mod tests {
         );
         assert_eq!(names(v.clone()).await, ["public", "spaces"]);
         assert!(find(&v, "agents/ada").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_upload_does_not_keep_the_agents_view_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(dir.path());
+        let (ada, lab) = (
+            Context::agent("ada", Some("local:lab")),
+            Context::space("local:lab"),
+        );
+        let v = Vfs::new(&d, ada.clone(), None, None, &dir.path().join("m")).unwrap();
+        let home = find(&v, "agents/ada").await.unwrap();
+        let f = v.create(home.ino, "notes.md").await.unwrap();
+        let leak = format!("key {}{}\n", "AKIA", "ABCDEFGHIJKLMNOP");
+        v.write(f.ino, 0, leak.as_bytes()).await.unwrap();
+        // The agent is done: the Space's own view is back.
+        v.set_context(lab).await.unwrap();
+        assert_eq!(v.context().principal.id(), "space:local-lab");
+        assert!(find(&v, "agents/ada").await.is_err());
+        // Nor does a handle from before reach what is left.
+        for r in [
+            v.read(f.ino, 0, 100).await.map(|_| ()),
+            v.write(f.ino, 0, b"x").await.map(|_| ()),
+            v.getattr(f.ino).await.map(|_| ()),
+        ] {
+            assert!(r.is_err());
+        }
+        // Nothing is lost: the agent finds its file, and mends it.
+        assert_eq!(v.pending().len(), 1);
+        v.set_context(ada).await.unwrap();
+        let f = find(&v, "agents/ada/notes.md").await.unwrap();
+        assert_eq!(v.read(f.ino, 0, 100).await.unwrap().0, leak.as_bytes());
+        v.truncate(f.ino, 0).await.unwrap();
+        v.write(f.ino, 0, b"likes tea").await.unwrap();
+        // Uploaded after the switch, it is still the agent's write.
+        *v.ctx.write().unwrap() = Context::space("local:lab");
+        v.flush("agents/ada/notes.md").await.unwrap();
+        assert!(v.pending().is_empty());
+        let (events, _) = d.audit().tail(50).unwrap();
+        let wrote = events
+            .iter()
+            .find(|e| e.path == "agents/ada/notes.md" && e.action == "write")
+            .expect("the agent's write is audited");
+        assert_eq!(wrote.principal, "agent:ada");
+    }
+
+    #[tokio::test]
+    async fn a_revoked_grant_ends_at_the_mount_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(dir.path());
+        let s = d.session(Context::user());
+        for name in ["plan.md", "later.md"] {
+            s.write(
+                &format!("agents/bob/outputs/{name}"),
+                b"secret".to_vec(),
+                Condition::None,
+            )
+            .await
+            .unwrap();
+        }
+        let v = Vfs::new(
+            &d,
+            Context::agent("ada", None),
+            None,
+            None,
+            &dir.path().join("m"),
+        )
+        .unwrap();
+        // A grant made while the folder is listed shows at once.
+        assert!(find(&v, "agents/bob/outputs").await.is_err());
+        let (who, folder) = ("agent:ada", "agents/bob/outputs/");
+        let g = d
+            .grant_migrated(who, folder, Mode::ReadWrite, "test")
+            .unwrap();
+        let outputs = find(&v, folder).await.unwrap();
+        let f = find(&v, "agents/bob/outputs/plan.md").await.unwrap();
+        assert_eq!(v.read(f.ino, 0, 10).await.unwrap().0, b"secret");
+        // Unsaved writes too.
+        let w = v.create(outputs.ino, "draft.md").await.unwrap();
+        v.write(w.ino, 0, b"draft").await.unwrap();
+        assert_eq!(v.readdir(outputs.ino).await.unwrap().len(), 3);
+        d.revoke(&g.id).unwrap();
+        assert!(v.read(f.ino, 0, 10).await.is_err(), "revoked, still read");
+        assert!(
+            v.readdir(outputs.ino).await.is_err(),
+            "revoked, still listed"
+        );
+        assert!(v.read(w.ino, 0, 10).await.is_err());
+        assert!(v.write(w.ino, 0, b"more").await.is_err());
+        assert!(find(&v, "agents/bob/outputs").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_listing_read_before_a_change_is_not_cached_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Staged::meeting(&dir.path().join("data"), false, "public/", 2);
+        let d = Drive::new(store.clone(), dir.path().join("state"));
+        // Past the store that waits: a session's own calls list the folder.
+        let put = store
+            .fs
+            .put("public/a.md", b"old".to_vec(), Condition::None);
+        put.await.unwrap();
+        let v = Vfs::new(&d, Context::user(), None, None, &dir.path().join("m")).unwrap();
+        let public = find(&v, "public").await.unwrap().ino;
+        let slow = tokio::spawn({
+            let v = v.clone();
+            async move { v.readdir(public).await.unwrap().len() }
+        });
+        // The listing was read; the file goes before the reader gets to it.
+        let (_, barrier, left) = &store.meet;
+        while left.load(Ordering::SeqCst) == 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        left.store(0, Ordering::SeqCst); // Only that one waits.
+        let gone = store.fs.delete("public/a.md", Condition::None);
+        gone.await.unwrap();
+        v.invalidate_key("public/a.md");
+        barrier.wait().await;
+        assert_eq!(slow.await.unwrap(), 1);
+        assert!(v.readdir(public).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2238,6 +2629,38 @@ mod tests {
         d.backend().get(key, None).await.unwrap().0
     }
 
+    /// A program that still has the old file open does not write into the one
+    /// that replaced it.
+    #[tokio::test]
+    async fn a_replaced_files_handle_does_not_reach_the_new_one() {
+        for unsaved in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (d, _, v) = home(dir.path(), "a", &dir.path().join("data"));
+            let public = find(&v, "public").await.unwrap().ino;
+            // The second is kept on this machine until its rename.
+            for (tmp, to) in [("config.new", "config"), ("._notes.x7", "notes")] {
+                let old = v.create(public, to).await.unwrap().ino;
+                v.write(old, 0, b"old content").await.unwrap();
+                let new = v.create(public, tmp).await.unwrap().ino;
+                v.write(new, 0, b"new").await.unwrap();
+                if !unsaved {
+                    v.flush_all().await.unwrap();
+                }
+                v.rename(public, tmp, public, to).await.unwrap();
+                let late = v.write(old, 3, b" and late").await;
+                v.flush_all().await.unwrap();
+                assert_eq!(read_key(&d, &format!("public/{to}")).await, b"new");
+                assert!(matches!(late, Err(Error::NotFound(_))), "{late:?}");
+                assert!(!v.knows(old));
+                // The new file keeps its own handle under the name.
+                assert_eq!(v.lookup(public, to).await.unwrap().ino, new);
+                v.write(new, 3, b"er").await.unwrap();
+                v.flush_all().await.unwrap();
+                assert_eq!(read_key(&d, &format!("public/{to}")).await, b"newer");
+            }
+        }
+    }
+
     /// `public/` with `a.txt` and `b.txt`, each saved or still pending.
     async fn two_files(dir: &Path, unsaved: [bool; 2]) -> (Drive, Arc<Vfs>, u64) {
         let (d, _f, v) = home(dir, "a", &dir.join("data"));
@@ -2369,6 +2792,8 @@ mod tests {
         cased: bool,
         /// A write of this key fails.
         refuse: Mutex<String>,
+        /// A write of this key never ends.
+        hang: Mutex<String>,
         /// The first listings of this folder wait for each other.
         meet: (String, tokio::sync::Barrier, std::sync::atomic::AtomicUsize),
     }
@@ -2383,6 +2808,7 @@ mod tests {
                 fs: FsBackend::new(root),
                 cased,
                 refuse: Mutex::default(),
+                hang: Mutex::default(),
                 meet: (folder.into(), tokio::sync::Barrier::new(n), n.into()),
             })
         }
@@ -2435,6 +2861,9 @@ mod tests {
             if *self.refuse.lock().unwrap() == key {
                 return Err(Error::Backend("no space left on device".into()));
             }
+            if *self.hang.lock().unwrap() == key {
+                std::future::pending::<()>().await;
+            }
             Ok(self.meta(self.fs.put(&self.at(key), bytes, cond).await?))
         }
         async fn get(&self, key: &str, version: Option<&str>) -> Result<(Vec<u8>, ObjectMeta)> {
@@ -2469,6 +2898,37 @@ mod tests {
         async fn versions(&self, key: &str) -> Result<Vec<crate::VersionInfo>> {
             self.fs.versions(&self.at(key)).await
         }
+    }
+
+    /// An upload, a rename or a delete given up half way (a caller's timeout,
+    /// an unmount) holds nothing back: what was written uploads next time.
+    #[tokio::test]
+    async fn an_upload_given_up_half_way_is_made_again() {
+        const SOON: Duration = Duration::from_secs(10);
+        let given_up = Duration::from_millis(300);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Staged::new(&dir.path().join("data"), false);
+        let d = Drive::new(store.clone(), dir.path().join("state"));
+        let v = Vfs::new(&d, Context::user(), None, None, &dir.path().join("m")).unwrap();
+        d.session(Context::user()).mkdir("public/").await.unwrap();
+        let public = find(&v, "public").await.unwrap().ino;
+        let f = v.create(public, "a.txt").await.unwrap().ino;
+        v.write(f, 0, b"kept").await.unwrap();
+
+        let hang = |key: &str| *store.hang.lock().unwrap() = key.into();
+        hang("public/a.txt");
+        assert!(tokio::time::timeout(given_up, v.flush_all()).await.is_err());
+        hang("public/b.txt");
+        let renamed = v.rename_with(public, "a.txt", public, "b.txt", RenameMode::Replace);
+        assert!(tokio::time::timeout(given_up, renamed).await.is_err());
+
+        hang("");
+        tokio::time::timeout(SOON, v.flush_all())
+            .await
+            .expect("still waiting for the upload that was given up")
+            .unwrap();
+        assert!(v.pending().is_empty());
+        assert_eq!(read_key(&d, "public/a.txt").await, b"kept");
     }
 
     /// A rename to another case that the store refuses, for a secret in the
@@ -3038,5 +3498,384 @@ mod tests {
             .unwrap();
         let b = find(&v, "public/b.txt").await.unwrap();
         assert_eq!(read_all(&v, b.ino).await, b"put by a tool");
+    }
+
+    /// `public/a` holding `content`, on a store in memory.
+    async fn shelved(dir: &Path, content: &[u8]) -> (Arc<Shelf>, Drive, Arc<Vfs>, u64) {
+        let shelf = Arc::new(Shelf::default());
+        let d = Drive::new(shelf.clone(), dir);
+        d.session(Context::user())
+            .write("public/a", content.to_vec(), Condition::None)
+            .await
+            .unwrap();
+        let v = Vfs::new(&d, Context::user(), None, None, dir).unwrap();
+        let a = find(&v, "public/a").await.unwrap().ino;
+        (shelf, d, v, a)
+    }
+
+    /// Files that were written long ago, as their upload timer sees them.
+    fn age(v: &Vfs, by: Duration) {
+        for x in v.dirty.lock().unwrap().values_mut() {
+            x.last_write = x.last_write.checked_sub(by).unwrap();
+        }
+    }
+
+    /// The mount asks for idle uploads several times a second. One that
+    /// failed is not tried again each time, however old the write is.
+    #[tokio::test]
+    async fn a_failed_upload_waits_before_it_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shelf, _d, v, a) = shelved(dir.path(), b"old").await;
+        v.write(a, 0, b"new").await.unwrap();
+        *shelf.refuse_key.lock().unwrap() = Some("public/a".into());
+        age(&v, Duration::from_secs(60));
+        for _ in 0..5 {
+            assert_eq!(v.upload_idle().await, 0);
+        }
+        assert_eq!(shelf.refused.load(Ordering::SeqCst), 1);
+        // A new write is tried as soon as it is idle.
+        v.write(a, 0, b"NEW").await.unwrap();
+        *shelf.refuse_key.lock().unwrap() = None;
+        age(&v, UPLOAD_IDLE);
+        assert_eq!(v.upload_idle().await, 1);
+        assert_eq!(shelf.get("public/a", None).await.unwrap().0, b"NEW");
+    }
+
+    /// The other device's version is copied aside once, not again on every
+    /// try of an upload that keeps failing after the copy.
+    #[tokio::test]
+    async fn a_failing_upload_makes_one_conflict_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shelf, _d, v, a) = shelved(dir.path(), b"old").await;
+        v.write(a, 0, b"new").await.unwrap();
+        shelf
+            .put("public/a", b"theirs".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        *shelf.refuse_key.lock().unwrap() = Some("public/a".into());
+        for _ in 0..3 {
+            v.flush("public/a").await.unwrap_err();
+            // Copies are named by the second.
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+        *shelf.refuse_key.lock().unwrap() = None;
+        v.flush("public/a").await.unwrap();
+        assert_eq!(shelf.get("public/a", None).await.unwrap().0, b"new");
+        let mut copies = shelf.list("public/a (conflict").await.unwrap();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        let copy = copies.pop().unwrap().key;
+        assert_eq!(shelf.get(&copy, None).await.unwrap().0, b"theirs");
+    }
+
+    /// A conflict is reported once its winner is stored, also when that took
+    /// more than one try.
+    #[tokio::test]
+    async fn a_conflict_is_reported_after_a_failed_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = Arc::new(Shelf::default());
+        let d = Drive::new(shelf.clone(), dir.path());
+        let id = DeviceId {
+            id: "dev".into(),
+            name: "DEV".into(),
+        };
+        let f = Feed::new(&d, id);
+        let put = |b: &[u8]| shelf.put("public/a", b.to_vec(), Condition::None);
+        put(b"old").await.unwrap();
+        let v = Vfs::new(&d, Context::user(), None, Some(f.clone()), dir.path()).unwrap();
+        let a = find(&v, "public/a").await.unwrap().ino;
+        v.write(a, 0, b"new").await.unwrap();
+        put(b"theirs").await.unwrap();
+        *shelf.refuse_key.lock().unwrap() = Some("public/a".into());
+        v.flush("public/a").await.unwrap_err();
+        assert!(f.status().conflicts.is_empty());
+        *shelf.refuse_key.lock().unwrap() = None;
+        v.flush("public/a").await.unwrap();
+        assert_eq!(f.status().conflicts.len(), 1);
+    }
+
+    /// A rename is a copy and a delete: what another device writes to the old
+    /// name between the two was deleted, though nobody had seen it.
+    #[tokio::test]
+    async fn a_rename_keeps_what_another_device_writes_to_the_old_name() {
+        let theirs = || b"theirs".to_vec();
+        for keeps_both in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (shelf, d, v, a) = shelved(dir.path(), b"old").await;
+            shelf.both.store(keeps_both, Ordering::SeqCst);
+            let s = d.session(Context::user());
+            let read = |key: &'static str| {
+                let s = &s;
+                async move { s.read(key, None).await.map(|(b, _)| b).ok() }
+            };
+            let public = find(&v, "public").await.unwrap().ino;
+            let put = |key: &'static str| shelf.put(key, b"old".to_vec(), Condition::None);
+            let after = |key: &str| *shelf.after.lock().unwrap() = Some((key.into(), theirs()));
+
+            // A file in the store.
+            after("public/a");
+            v.rename(public, "a", public, "b").await.unwrap();
+            assert_eq!(read("public/b").await.unwrap(), b"old");
+            assert_eq!(read("public/a").await, Some(theirs()));
+
+            // One in a folder; the others move as ever.
+            put("public/pack/1").await.unwrap();
+            put("public/pack/2").await.unwrap();
+            after("public/pack/1");
+            v.rename(public, "pack", public, "moved").await.unwrap();
+            assert_eq!(read("public/pack/1").await, Some(theirs()));
+            assert_eq!(read("public/pack/2").await, None);
+            assert_eq!(read("public/moved/1").await.unwrap(), b"old");
+            assert_eq!(read("public/moved/2").await.unwrap(), b"old");
+
+            // One with unsaved writes.
+            v.write(a, 0, b"new").await.unwrap();
+            after("public/b");
+            v.rename(public, "b", public, "c").await.unwrap();
+            assert_eq!(read("public/c").await.unwrap(), b"new");
+            assert_eq!(read("public/b").await, Some(theirs()));
+
+            // One made here, whose name another device took before the upload.
+            let n = v.create(public, "n").await.unwrap();
+            v.write(n.ino, 0, b"mine").await.unwrap();
+            shelf
+                .put("public/n", theirs(), Condition::None)
+                .await
+                .unwrap();
+            v.rename(public, "n", public, "m").await.unwrap();
+            assert_eq!(read("public/m").await.unwrap(), b"mine");
+            assert_eq!(read("public/n").await, Some(theirs()));
+        }
+    }
+
+    /// The object a cloud console makes for an empty folder (`docs/`) has no
+    /// name of its own: listed, it was a file called nothing.
+    #[tokio::test]
+    async fn a_folder_another_tool_made_in_the_bucket_is_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shelf, d, v, _) = shelved(dir.path(), b"").await;
+        for key in ["public/docs/", "public/docs/sub/"] {
+            shelf.put(key, vec![], Condition::None).await.unwrap();
+        }
+        shelf
+            .put("public/docs/x", b"x".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        let s = d.session(Context::user());
+        let names = |path: &'static str| {
+            let s = &s;
+            async move {
+                let found = s.ls(path).await.unwrap();
+                found.into_iter().map(|e| e.name).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(names("public/docs").await, ["sub", "x"]);
+        assert!(names("public/docs/sub").await.is_empty());
+        let walked = s.walk("public/docs").await.unwrap();
+        assert_eq!(walked.len(), 1);
+        assert_eq!(walked[0].key, "public/docs/x");
+        let to = dir.path().join("pulled");
+        crate::sync::pull_dir(&s, "public/docs/", &to)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(to.join("x")).unwrap(), b"x");
+
+        let public = find(&v, "public").await.unwrap().ino;
+        v.rename(public, "docs", public, "moved").await.unwrap();
+        assert!(keys(&d, "public/docs/").await.is_empty());
+        assert_eq!(names("public/moved").await, ["sub", "x"]);
+        shelf
+            .put("public/empty/", vec![], Condition::None)
+            .await
+            .unwrap();
+        s.rmdir("public/empty").await.unwrap();
+        assert!(keys(&d, "public/empty/").await.is_empty());
+    }
+
+    /// An upload that ends while another write is on its way into the file
+    /// does not take that write with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_during_an_upload_is_never_lost() {
+        const WRITES: usize = 2000;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, d, v, a) = shelved(dir.path(), b"").await;
+        for i in 0..WRITES {
+            let v2 = v.clone();
+            let uploads = tokio::spawn(async move { v2.flush("public/a").await });
+            v.write(a, i as u64, b"x").await.unwrap();
+            uploads.await.unwrap().unwrap();
+        }
+        v.flush("public/a").await.unwrap();
+        let stored = read_key(&d, "public/a").await;
+        let lost = stored.iter().filter(|b| **b != b'x').count();
+        assert_eq!((stored.len(), lost), (WRITES, 0));
+    }
+
+    /// An fsync that finds an upload under way answers for the content, not
+    /// for the wait.
+    #[tokio::test]
+    async fn waiting_for_an_upload_that_fails_is_not_a_success() {
+        for failures in [1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let (shelf, d, v, a) = shelved(dir.path(), b"old").await;
+            v.write(a, 0, b"new").await.unwrap();
+            shelf.slow_ms.store(150, Ordering::SeqCst);
+            shelf.refuse.store(failures, Ordering::SeqCst);
+            let v2 = v.clone();
+            let first = tokio::spawn(async move { v2.flush("public/a").await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let second = v.flush("public/a").await;
+            assert!(first.await.unwrap().is_err());
+            let stored = read_key(&d, "public/a").await;
+            if failures == 1 {
+                second.unwrap();
+                assert_eq!(stored, b"new");
+            } else {
+                assert!(second.is_err());
+                assert_eq!(stored, b"old");
+            }
+        }
+    }
+
+    /// Someone else's version lands between the look at the store and the
+    /// write: it stays as a conflict copy.
+    #[tokio::test]
+    async fn a_version_that_lands_during_an_upload_is_kept() {
+        for content in [&b"old"[..], b""] {
+            let dir = tempfile::tempdir().unwrap();
+            let (shelf, d, v, a) = shelved(dir.path(), content).await;
+            v.write(a, 0, b"mine").await.unwrap();
+            *shelf.first.lock().unwrap() = Some(b"theirs".to_vec());
+            v.flush("public/a").await.unwrap();
+            assert_eq!(read_key(&d, "public/a").await, b"mine");
+            let all = keys(&d, "public/").await;
+            let [_, copy] = &all[..] else {
+                panic!("a conflict copy: {all:?}");
+            };
+            assert_eq!(read_key(&d, copy).await, b"theirs");
+        }
+    }
+
+    /// A store that cannot give the whole file fails the write: saved
+    /// without its end, the file would be cut for everyone.
+    #[tokio::test]
+    async fn a_file_that_cannot_be_read_whole_is_not_saved_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shelf, d, v, a) = shelved(dir.path(), b"a whole file").await;
+        shelf.cut.store(7, Ordering::SeqCst);
+        assert_eq!(v.write(a, 0, b"A").await.unwrap_err().tag(), "backend");
+        v.flush_all().await.unwrap();
+        assert_eq!(read_key(&d, "public/a").await, b"a whole file");
+        assert_eq!(fs::read_dir(dir.path().join("spool")).unwrap().count(), 0);
+        shelf.cut.store(0, Ordering::SeqCst);
+        v.write(a, 0, b"A").await.unwrap();
+        v.flush_all().await.unwrap();
+        assert_eq!(read_key(&d, "public/a").await, b"A whole file");
+    }
+
+    #[tokio::test]
+    async fn a_delete_the_store_refuses_keeps_what_was_not_saved_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shelf, d, v, a) = shelved(dir.path(), b"old").await;
+        v.write(a, 0, b"new").await.unwrap();
+        shelf.refuse.store(1, Ordering::SeqCst);
+        let public = find(&v, "public").await.unwrap().ino;
+        v.unlink(public, "a").await.unwrap_err();
+        assert_eq!(read_all(&v, a).await, b"new");
+        v.flush_all().await.unwrap();
+        assert_eq!(read_key(&d, "public/a").await, b"new");
+        v.unlink(public, "a").await.unwrap();
+        assert!(keys(&d, "public/").await.is_empty());
+    }
+
+    /// A program that gave up on a slow delete makes the file again: the
+    /// delete, when it ends, takes only what it was for.
+    #[tokio::test]
+    async fn a_file_made_again_during_its_delete_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shelf, d, v, a) = shelved(dir.path(), b"old").await;
+        let public = find(&v, "public").await.unwrap().ino;
+        v.write(a, 0, b"unsaved").await.unwrap();
+        shelf.slow_ms.store(150, Ordering::SeqCst);
+        let v2 = v.clone();
+        let delete = tokio::spawn(async move { v2.unlink(public, "a").await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let again = v.create(public, "a").await.unwrap().ino;
+        v.write(again, 0, b"new").await.unwrap();
+        delete.await.unwrap().unwrap();
+        v.flush_all().await.unwrap();
+        assert_eq!(read_key(&d, "public/a").await, b"new");
+    }
+
+    #[tokio::test]
+    async fn no_file_is_larger_than_a_store_can_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _, v, a) = shelved(dir.path(), b"old").await;
+        for r in [
+            v.write(a, u64::MAX, b"x").await,
+            v.write(a, 1 << 61, b"x").await,
+            v.truncate(a, 1 << 61).await,
+        ] {
+            assert_eq!(r.unwrap_err().tag(), "invalid_argument");
+        }
+        assert_eq!(read_all(&v, a).await, b"old");
+        assert_eq!(v.read(a, u64::MAX, u64::MAX).await.unwrap(), (vec![], true));
+    }
+
+    /// A temporary file under a name that stays on this machine, renamed to a
+    /// real one (how `rsync` writes `__init__.py`), is stored.
+    #[tokio::test]
+    async fn a_local_only_file_renamed_to_a_real_name_is_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _, v) = home(dir.path(), "a", &dir.path().join("data"));
+        let public = find(&v, "public").await.unwrap().ino;
+        for (mode, body) in [
+            (RenameMode::NoReplace, b"one"),
+            (RenameMode::Replace, b"two"),
+        ] {
+            let tmp = v.create(public, ".__init__.py.x7Qa2").await.unwrap();
+            v.write(tmp.ino, 0, body).await.unwrap();
+            v.rename_with(public, ".__init__.py.x7Qa2", public, "__init__.py", mode)
+                .await
+                .unwrap();
+            let there = find(&v, "public/__init__.py").await.unwrap();
+            assert_eq!(there.ino, tmp.ino, "an open file stays the same file");
+            assert_eq!(v.read(there.ino, 0, 10).await.unwrap().0, body);
+            assert!(find(&v, "public/.__init__.py.x7Qa2").await.is_err());
+            let stored = d.session(Context::user());
+            let (bytes, _) = stored.read("public/__init__.py", None).await.unwrap();
+            assert_eq!(bytes, body);
+        }
+        // Refused, it stays where it was.
+        v.create(public, "._x").await.unwrap();
+        let e = v
+            .rename_with(public, "._x", public, "__init__.py", RenameMode::NoReplace)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::Precondition(_)), "{e:?}");
+        assert!(find(&v, "public/._x").await.is_ok());
+    }
+
+    /// New keys for the same bucket make a new backend with the same
+    /// identity: reads go through it, not through the revoked keys.
+    #[tokio::test]
+    async fn reads_use_the_backend_the_drive_has_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = Arc::new(Shelf::default());
+        let new = Arc::new(Shelf::default());
+        for (s, body) in [(&old, b"old"), (&new, b"new")] {
+            s.put("public/a.txt", body.to_vec(), Condition::None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(old.identity(), new.identity());
+        let d = Drive::new(old, dir.path());
+        let v = Vfs::new(&d, Context::user(), None, None, &dir.path().join("m")).unwrap();
+        let read = async || {
+            let a = find(&v, "public/a.txt").await.unwrap();
+            v.read(a.ino, 0, 10).await.unwrap().0
+        };
+        assert_eq!(read().await, b"old");
+        d.set_backend(new);
+        assert_eq!(read().await, b"new");
     }
 }

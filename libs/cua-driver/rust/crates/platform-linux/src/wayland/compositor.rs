@@ -25,8 +25,9 @@ use crate::x11::WindowInfo;
 use anyhow::{Context, Result};
 use cua_driver_core::desktop_state::foreground::{identity, operation_deadline};
 use cua_driver_core::desktop_state::Window;
-use cua_driver_core::image_utils::CapturedImage;
-use cua_driver_core::os_backend::Monitor;
+use cua_driver_core::image_utils::RgbaFrame;
+use cua_driver_core::os::Monitor;
+use cua_driver_core::os::RawCapture;
 use std::time::{Duration, Instant};
 
 /// `(x, y, width, height)` in layout coordinates.
@@ -142,22 +143,23 @@ pub(super) trait WaylandCompositor: Sync {
 
     // ── Capture ──────────────────────────────────────────────────────────
 
-    fn capture_window(&self, _id: u64, _pid: Option<u32>) -> Outcome<CapturedImage> {
+    fn capture_window(&self, _id: u64, _pid: Option<u32>) -> Outcome<RgbaFrame> {
         Outcome::NotApplicable
+    }
+
+    /// [`capture_window`](Self::capture_window) with the window's logical size,
+    /// for an adapter that copies the output pixels of a scaled window.
+    fn capture_window_pixels(&self, id: u64, pid: Option<u32>) -> Outcome<RawCapture> {
+        self.capture_window(id, pid).and_then(RawCapture::whole)
     }
 
     /// Pixels of window `id` scaled down by the compositor to `max_dimension`,
     /// with the window's logical size.
-    fn preview_window(
-        &self,
-        _id: u64,
-        _pid: u32,
-        _max_dimension: u32,
-    ) -> Outcome<(Vec<u8>, u32, u32)> {
+    fn preview_window(&self, _id: u64, _pid: u32, _max_dimension: u32) -> Outcome<RawCapture> {
         Outcome::NotApplicable
     }
 
-    fn capture_display(&self) -> Outcome<CapturedImage> {
+    fn capture_display(&self) -> Outcome<RgbaFrame> {
         Outcome::NotApplicable
     }
 

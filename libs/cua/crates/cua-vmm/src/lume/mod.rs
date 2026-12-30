@@ -277,14 +277,11 @@ fn read_gateway(dir: &std::path::Path) -> Option<LumeGateway> {
         .and_then(|b| serde_json::from_slice(&b).ok())
 }
 
-/// Writes [`GATEWAY_FILE`] into `dir` atomically via a temporary file and
-/// rename (matching [`crate::netgw::write_rules_named`]) so concurrent readers
+/// Writes [`GATEWAY_FILE`] into `dir` atomically (matching [`crate::netgw::write_rules_named`]) so concurrent readers
 /// never see a half-written record.
 fn write_gateway(dir: &std::path::Path, gw: &LumeGateway) -> Result<()> {
     let path = dir.join(GATEWAY_FILE);
-    let tmp = dir.join(format!("{GATEWAY_FILE}.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(gw)?)?;
-    std::fs::rename(&tmp, &path)
+    host::write_atomic(&path, &serde_json::to_vec_pretty(gw)?)
         .map_err(|e| VmmError::other(format!("write the gateway record {}: {e}", path.display())))
 }
 
@@ -899,6 +896,16 @@ impl NewDirGuard {
 
     fn take(&mut self) -> Option<PathBuf> {
         self.0.take()
+    }
+}
+
+/// A file still being written, removed when dropped (a rename moved the
+/// finished one away).
+struct UnfinishedFile(PathBuf);
+
+impl Drop for UnfinishedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -2014,38 +2021,49 @@ impl LumeRuntime {
         let dir = self.cfg.root.join(&spec.name);
         std::fs::create_dir_all(&dir)?;
         let raw = dir.join("disk.img");
-        if !raw.exists() {
-            // The raw copy is sparse; the guest's first writes land on top.
-            crate::disk::ensure_space(
-                &dir,
-                std::fs::metadata(src)
-                    .map(|m| m.len())
-                    .unwrap_or(0)
-                    .saturating_add(crate::disk::VM_CREATE_ESTIMATE),
-                &format!("create VM {}", spec.name),
-            )?;
-            let qemu_img = host::which("qemu-img").ok_or_else(|| {
-                VmmError::missing(
-                    "qemu-img",
-                    "needed to convert Linux disks for Lume (`brew install qemu`)",
-                )
-            })?;
-            let src = crate::disk_image::AdmittedDisk::admit(src)?;
-            let (s, d) = (src.path().display().to_string(), raw.display().to_string());
-            let fmt = src.format().as_str();
+        // Lume has no VM of this name, so a disk that is there is what an
+        // interrupted create or another VM left: never this one's. The new
+        // one takes its place once it is whole.
+        // The raw copy is sparse; the guest's first writes land on top.
+        crate::disk::ensure_space(
+            &dir,
+            std::fs::metadata(src)
+                .map(|m| m.len())
+                .unwrap_or(0)
+                .saturating_add(crate::disk::VM_CREATE_ESTIMATE),
+            &format!("create VM {}", spec.name),
+        )?;
+        let qemu_img = host::which("qemu-img").ok_or_else(|| {
+            VmmError::missing(
+                "qemu-img",
+                "needed to convert Linux disks for Lume (`brew install qemu`)",
+            )
+        })?;
+        let src = crate::disk_image::AdmittedDisk::admit(src)?;
+        let new = UnfinishedFile(dir.join(format!(".disk.img.{}", host::unique_suffix())));
+        let (s, d) = (
+            src.path().display().to_string(),
+            new.0.display().to_string(),
+        );
+        let fmt = src.format().as_str();
+        host::run(
+            &qemu_img,
+            &["convert", "-q", "-f", fmt, "-O", "raw", &s, &d],
+        )
+        .await?;
+        if let Some(gb) = spec.disk_size_gb {
             host::run(
                 &qemu_img,
-                &["convert", "-q", "-f", fmt, "-O", "raw", &s, &d],
+                &["resize", "-q", "-f", "raw", &d, &format!("{gb}G")],
             )
             .await?;
-            if let Some(gb) = spec.disk_size_gb {
-                host::run(
-                    &qemu_img,
-                    &["resize", "-q", "-f", "raw", &d, &format!("{gb}G")],
-                )
-                .await?;
-            }
         }
+        // Another create of this name may have finished meanwhile, and its
+        // VM may be running on the disk that is there.
+        if self.client.get(&spec.name).await?.is_some() {
+            return Err(VmmError::AlreadyExists(spec.name.clone()));
+        }
+        std::fs::rename(&new.0, &raw)?;
         // SSH key / raw user-data plus the guest env (the spacesd token).
         let seed = crate::cloudinit::seed_for_spec(&spec.name, spec)?;
         let seed_path = match seed {
@@ -2081,6 +2099,10 @@ impl LumeRuntime {
             "--log-file".into(),
             log.display().to_string(),
         ];
+        if !builtin::vnc_enabled() {
+            args.push("--vnc".into());
+            args.push("disabled".into());
+        }
         if let Some(s) = seed {
             args.push("--mount".into());
             args.push(s.display().to_string());
@@ -2222,6 +2244,11 @@ impl LumeRuntime {
                 )));
             }
             if vm.status != "pulling" {
+                // Also for a base from before: one that failed this check
+                // and could not be removed must not pass on the next try.
+                if let Some((_, want)) = lume_tag_and_digest(pinned) {
+                    self.check_pulled_digest(reference, want, base_name).await?;
+                }
                 OwnedVms::default().touch(base_name);
                 return Ok(CheckpointInfo::now(
                     base_name,
@@ -2335,6 +2362,28 @@ impl LumeRuntime {
                 }
             }
         }
+        // One at a time across processes too (the app's daemon and the CLI).
+        // Whoever waited finds the base the other one built.
+        let work = host::cua_home().join("vmm").join("lume").join("derive");
+        let building_here = derive::lock(&work).await?;
+        // (An error here is the pull that just failed; the clone at the end
+        // refuses a name that is taken.)
+        if matches!(self.client.get(base_name).await, Ok(Some(vm)) if vm.status == "stopped") {
+            OwnedVms::default().touch(base_name);
+            return Ok(info());
+        }
+        // Built under a temporary name and cloned into place only once it is
+        // complete, so no Space is ever a clone of a half-built base. One that
+        // a cut off build left goes first (it may hold the disk needed below).
+        let building = format!("{base_name}-new");
+        if self.client.get(&building).await?.is_some() {
+            self.verify_owned_vm(&building).map_err(|e| match e {
+                VmmError::NotFound(name) => VmmError::AlreadyExists(name),
+                e => e,
+            })?;
+            let _ = self.client.stop_for_delete(&building).await;
+            delete_and_forget(&self.client, &building).await?;
+        }
         // The full image the build starts from: a base the SDK already holds
         // for this macOS version (no second download), else the image itself.
         let version = parent
@@ -2394,25 +2443,31 @@ impl LumeRuntime {
                 .detail("Building the macOS Space with developer tools (first time only)"),
         );
         // Recorded before the build, as for a pull: a build cut off still
-        // leaves a VM the cache GC may remove; a failed one's record goes.
-        owned.mark(base_name, OwnedKind::Base, Some(reference));
-        let work = host::cua_home().join("vmm").join("lume").join("derive");
-        let built = derive::Derive {
-            lume: &lume,
-            storage: &self.vm_dir(),
-            base_vm: &parent_base,
-            name: base_name,
-            work: &work,
-        }
-        .run()
-        .await;
-        if let Err(e) = built {
-            if !matches!(self.client.get(base_name).await, Ok(Some(_))) {
-                owned.forget(base_name);
+        // leaves a VM the cache GC may remove.
+        owned.mark(&building, OwnedKind::Base, Some(reference));
+        let made = async {
+            derive::Derive {
+                lume: &lume,
+                storage: &self.vm_dir(),
+                base_vm: &parent_base,
+                name: &building,
+                work: &work,
+                lock: &building_here,
             }
-            return Err(e);
+            .run()
+            .await?;
+            self.clone_recorded(&building, base_name, false, OwnedKind::Base, reference)
+                .await
         }
-        owned.mark(base_name, OwnedKind::Base, Some(reference));
+        .await;
+        if matches!(self.client.get(&building).await, Ok(Some(_))) {
+            let _ = self.client.stop_for_delete(&building).await;
+        }
+        // Still recorded when it fails: the next build deletes it.
+        if let Err(e) = delete_and_forget(&self.client, &building).await {
+            tracing::warn!(vm = %building, error = %e, "could not delete the VM the base was built in");
+        }
+        made?;
         owned.touch(&parent_base);
         Ok(info())
     }
@@ -2420,19 +2475,12 @@ impl LumeRuntime {
     /// Lume pulled `tag` into `base_name`, which is named for digest `want`.
     /// When the tag has moved since (or the reference pinned an older
     /// digest), the pull fetched another image: the base is removed rather
-    /// than kept under `want`'s name for every later clone to inherit. A
-    /// Lume that recorded no digest cannot be checked.
+    /// than kept under `want`'s name for every later clone to inherit. So is
+    /// a base Lume recorded no digest for: nothing shows it is `want`.
     async fn check_pulled_digest(&self, tag: &str, want: &str, base_name: &str) -> Result<()> {
-        let Some(got) = lease::pulled_digest(&host::home_dir(), base_name) else {
-            tracing::warn!(
-                base_name,
-                want,
-                "Lume recorded no manifest digest for the pulled base; it is not checked"
-            );
-            return Ok(());
-        };
+        let got = lease::pulled_digest(&host::home_dir(), base_name);
         // Registries may spell a digest's hex in upper case.
-        if got.eq_ignore_ascii_case(want) {
+        if got.as_ref().is_some_and(|g| g.eq_ignore_ascii_case(want)) {
             return Ok(());
         }
         let note = match self.client.delete(base_name).await {
@@ -2444,11 +2492,17 @@ impl LumeRuntime {
                 " (the pulled base {base_name} could not be removed: {e}; `lume delete {base_name}`)"
             ),
         };
-        Err(VmmError::DigestMoved {
-            tag: tag.into(),
-            want: want.into(),
-            got,
-            note,
+        Err(match got {
+            Some(got) => VmmError::DigestMoved {
+                tag: tag.into(),
+                want: want.into(),
+                got,
+                note,
+            },
+            None => VmmError::Other(format!(
+                "Lume recorded no manifest digest for {tag}, so the image cannot be verified as \
+                 {want}; update Lume and try again{note}"
+            )),
         })
     }
 
@@ -5226,6 +5280,48 @@ mod tests {
         );
     }
 
+    /// A base pinned to a digest that Lume recorded no digest for is removed
+    /// and refused, both right after its pull and when it is there already.
+    #[tokio::test]
+    async fn a_pinned_base_without_a_recorded_digest_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let tag = "registry.example/test/macos:unrecorded";
+        let want = format!("sha256:{}", "c".repeat(64));
+        let pinned = format!("{tag}@{want}");
+        let base = base_vm_name(&pinned);
+        let (url, seen) = fake_lume_vms(
+            vec![mac_vm(&base, "stopped", false, "aa:00:00:00:00:01")],
+            &[],
+        )
+        .await;
+        let rt = rt_at(url, dir.path());
+        let deleted = [format!("DELETE /lume/vms/{base}")];
+
+        OwnedVms::default().mark(&base, OwnedKind::Base, Some(&pinned));
+        let err = rt.check_pulled_digest(tag, &want, &base).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, VmmError::Other(_)), "{err:?}");
+        assert!(
+            msg.contains("no manifest digest") && msg.contains(&want),
+            "{msg}"
+        );
+        assert_eq!(posts(&seen), deleted);
+        assert!(!OwnedVms::default().list().iter().any(|r| r.name == base));
+
+        seen.lock().unwrap().clear();
+        let err = rt
+            .pull_base(&ImageSource::oci(&pinned), &base, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VmmError::Other(_)), "{err:?}");
+        assert_eq!(posts(&seen), deleted, "removed, and not pulled or used");
+
+        // A reference that pins no digest has nothing to check.
+        rt.pull_base(&ImageSource::oci(tag), &base, None, None)
+            .await
+            .unwrap();
+    }
+
     /// A checkpoint of a running macOS VM keeps its memory: save, clone
     /// with the state, resume the source from its own state. A fork of a
     /// checkpoint with a state carries the state.
@@ -5929,6 +6025,25 @@ mod tests {
             let err = exec.login().unwrap_err();
             assert!(err.to_string().contains("forwards no SSH port"), "{err}");
         }
+    }
+
+    #[test]
+    fn gateway_records_written_at_once_do_not_break_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = LumeGateway {
+            network: "gateway:/a".into(),
+            ports: [(22, 50022)].into(),
+        };
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..100 {
+                        write_gateway(dir.path(), &gw).unwrap();
+                        assert!(read_gateway(dir.path()).is_some());
+                    }
+                });
+            }
+        });
     }
 
     #[test]

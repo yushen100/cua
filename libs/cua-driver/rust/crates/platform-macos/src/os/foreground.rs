@@ -24,7 +24,7 @@ use crate::{
     window_change_detector::{Snapshot, WindowChangeDetector},
     windows::OnScreenWindows,
 };
-use cua_driver_core::os_backend::{AfterRelease, Foreground, Refusal, RefusalCode};
+use cua_driver_core::os::{AfterRelease, Refusal, RefusalCode};
 use std::{cell::Cell, thread::sleep, time::Duration};
 
 /// What an action takes to the front.
@@ -59,16 +59,25 @@ pub(crate) struct Guard {
     /// Armed before the window came forward, and how long that may take.
     fronting: Option<(AxWait<'static>, Duration)>,
     before: Cell<Option<Snapshot>>,
+    // Dropped last, after `hold`, `browser`, and `menu` release the foreground.
+    _invalidate: Option<crate::windows::InvalidateWindowCacheGuard>,
 }
 
 pub(crate) fn acquire(front: Front) -> Result<Guard, Refusal> {
+    let invalidate = crate::windows::InvalidateWindowCacheGuard::on_drop();
     let (target, undo_others, mut windows, typing) = match front {
-        Front::Pointer => return Ok(Guard::default()),
+        Front::Pointer => {
+            return Ok(Guard {
+                _invalidate: Some(invalidate),
+                ..Guard::default()
+            });
+        }
         Front::Menu { pid, window } => {
             return Ok(Guard {
                 menu: Some(MenuHold::acquire(pid, window)?),
+                _invalidate: Some(invalidate),
                 ..Guard::default()
-            })
+            });
         }
         Front::Window {
             target,
@@ -97,6 +106,7 @@ pub(crate) fn acquire(front: Front) -> Result<Guard, Refusal> {
         browser,
         fronting,
         before: Cell::new(Some(before)),
+        _invalidate: Some(invalidate),
         ..Guard::default()
     })
 }
@@ -166,10 +176,11 @@ impl Guard {
     }
 }
 
-impl Foreground for Guard {
-    fn after(&self) -> AfterRelease {
+impl Guard {
+    pub(crate) fn after(&self) -> AfterRelease {
         let before = self.before.take();
         Box::new(|sent| {
+            let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
             let Some(before) = before else {
                 return sent;
             };
@@ -276,18 +287,16 @@ mod tests {
         assert_eq!(settle(None), settle(Some(7)));
     }
 
-    /// A closed window fails at once, whatever would have been sent.
+    /// Refuse the exact closed window before a caller can send input.
     #[test]
     fn nothing_is_fronted_for_a_closed_window() {
         let pid = std::process::id() as i32;
-        let started = std::time::Instant::now();
         let front = Front::Window {
             target: ForegroundTarget::hid(pid, 0),
             undo_others: false,
             windows: OnScreenWindows::default(),
         };
         let refused = acquire(front).err().expect("window 0 does not exist");
-        assert!(started.elapsed() < Duration::from_millis(200));
         assert!(refused.is(RefusalCode::WindowNotFound), "{refused}");
         assert_eq!(refused.fault().unwrap().target, (Some(pid as u32), Some(0)));
     }

@@ -471,6 +471,20 @@ test("waitForPresence folds into the roster and is bounded", async () => {
   await assert.rejects(waitForPresence(session, () => true, 50, 3), /no matching event/)
 })
 
+test("waitForPresence takes a fractional and an unlimited timeout", async () => {
+  for (const timeoutMs of [1_000.5, Infinity]) {
+    const waits = []
+    const session = {
+      nextEvent: async (ms) => {
+        waits.push(ms)
+        return { kind: "keep_alive" }
+      },
+    }
+    assert.equal((await waitForPresence(session, () => true, timeoutMs)).kind, "keep_alive")
+    assert.ok(waits.length === 1 && waits[0] > 0n)
+  }
+})
+
 test("presence colors: stable per id, pinned to the Rust core's values, readable text", async () => {
   assert.deepEqual(["ada", "bo", "koala", "inbox", "sales"].map(presenceColor), ["#bcf60c", "#4363d8", "#46f0f0", "#bcf60c", "#f58231"])
   assert.ok(PRESENCE_PALETTE.includes(presenceColor("ünïcode-bot")))
@@ -503,4 +517,61 @@ test("the roster's assigned color wins over the stable one, for avatar and curso
   assert.equal(r.get("k").color, r.colorOf("koala"))
   r.apply({ kind: "left", participantId: "k" })
   assert.equal(r.colorOf("koala"), stable, "after it leaves: the stable color again")
+})
+
+test("a member that cannot be read does not hold back the others' replies", async () => {
+  const m = new Messenger()
+  const latestReply = m.latestReply.bind(m)
+  m.latestReply = async (botID) => {
+    if (botID === "ada") throw new Error("ada is unreachable")
+    return latestReply(botID)
+  }
+  m.replies.set("bo", "done")
+  const store = new GroupChatStore(m)
+  const chat = store.create("Launch", ["ada", "bo"])
+  await assert.rejects(store.collectReplies(chat.id), /ada is unreachable/)
+  assert.equal(chat.messages.at(-1).text, "done")
+})
+
+test("a scheduler interval longer than a timer can hold does not spin", async () => {
+  const store = new RoutineStore(memoryStorage(), new Runner())
+  let ticks = 0
+  store.startScheduler(Infinity, () => {
+    ticks++
+    return t0
+  })
+  await new Promise((r) => setTimeout(r, 60))
+  store.stopScheduler()
+  assert.equal(ticks, 1)
+})
+
+test("a bot removed while a message goes out does not get it", async () => {
+  const told = []
+  let release
+  const store = new GroupChatStore({
+    deliver: async (_text, botID) => {
+      told.push(botID)
+      if (botID === "ada") await new Promise((resolve) => (release = resolve))
+      return { botID, accepted: true, reason: "" }
+    },
+    latestReply: async () => undefined,
+    isWorking: () => false,
+    displayName: (id) => id,
+  })
+  const chat = store.create("Launch", ["ada", "bo", "cy"])
+  const sending = store.send("the new password is in the vault", chat.id)
+  store.remove("bo", chat.id)
+  store.add("di", chat.id)
+  release()
+  const deliveries = await sending
+  assert.deepEqual(told, ["ada", "cy"], "bo left, and di was not there when it was said")
+  assert.deepEqual(deliveries.map((d) => d.botID), ["ada", "cy"])
+
+  // A group deleted meanwhile tells nobody else.
+  told.length = 0
+  const last = store.send("one more thing", chat.id)
+  store.delete(chat.id)
+  release()
+  await last
+  assert.deepEqual(told, ["ada"])
 })

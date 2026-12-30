@@ -212,6 +212,19 @@ async def test_failed_launch_leaves_only_the_callers_disk(runtime, launches, tmp
     assert disk.read_bytes() == b"caller data"
 
 
+@pytest.mark.parametrize("layered", [False, True])
+async def test_a_failed_persistent_launch_leaves_no_disk(runtime, launches, tmp_path, layered):
+    disk = _disk(tmp_path / "caller.qcow2")
+    image = Image.from_file(str(disk))
+    launches.returncode = 1
+
+    with pytest.raises(RuntimeError, match="launch failed"):
+        await runtime.start(image.run("true") if layered else image, "vm", ephemeral=False)
+
+    assert list((tmp_path / "ovl").iterdir()) == []
+    assert disk.read_bytes() == b"caller data"
+
+
 class _FakePopen:
     def __init__(
         self,
@@ -253,6 +266,19 @@ def _stop_commands(calls: list) -> list:
     return [c for c in calls if "kill" in c]
 
 
+def _failing_popen(returncode: int, message: bytes, spawned: list):
+    """Popen for a QEMU that writes ``message`` to the stderr it is given, and exits."""
+
+    def popen(cmd, *, stderr, **kwargs):
+        # A pipe that nobody reads blocks QEMU once it is full.
+        assert stderr is not subprocess.PIPE
+        stderr.write(message)
+        spawned.append(_FakePopen(returncode=returncode))
+        return spawned[-1]
+
+    return popen
+
+
 def _enable_popen_mode(monkeypatch) -> None:
     monkeypatch.setattr(qemu._plat, "system", lambda: "Windows")
     monkeypatch.setattr(time, "sleep", lambda _seconds: None)
@@ -260,13 +286,14 @@ def _enable_popen_mode(monkeypatch) -> None:
 
 async def test_popen_nonzero_exit_pops_closes_and_removes_overlay(monkeypatch, launches, tmp_path):
     _enable_popen_mode(monkeypatch)
-    proc = _FakePopen(returncode=1, stderr=b"disk error")
-    monkeypatch.setattr(qemu.subprocess, "Popen", lambda *a, **k: proc)
+    spawned: list = []
+    monkeypatch.setattr(qemu.subprocess, "Popen", _failing_popen(1, b"disk error", spawned))
     rt = QEMUBaremetalRuntime()
 
     with pytest.raises(RuntimeError, match="disk error"):
         await rt.start(_layered(tmp_path), "vm")
 
+    (proc,) = spawned
     assert "vm" not in rt._processes
     assert proc.stderr.closed
     assert not proc.terminated
@@ -295,13 +322,14 @@ async def test_popen_spawn_error_removes_overlay(monkeypatch, launches, tmp_path
 
 async def test_popen_invalid_utf8_stderr_still_cleans_up(monkeypatch, launches, tmp_path):
     _enable_popen_mode(monkeypatch)
-    proc = _FakePopen(returncode=2, stderr=b"\xff\xfe")
-    monkeypatch.setattr(qemu.subprocess, "Popen", lambda *a, **k: proc)
+    spawned: list = []
+    monkeypatch.setattr(qemu.subprocess, "Popen", _failing_popen(2, b"bad \xff disk", spawned))
     rt = QEMUBaremetalRuntime()
 
-    with pytest.raises(UnicodeDecodeError):
+    with pytest.raises(RuntimeError, match="bad \ufffd disk"):
         await rt.start(_layered(tmp_path), "vm")
 
+    (proc,) = spawned
     assert "vm" not in rt._processes
     assert proc.stderr.closed
     assert not proc.terminated
@@ -339,11 +367,12 @@ async def test_popen_is_ready_failure_terminates_and_removes_overlay(
     [
         FileNotFoundError("qemu missing"),
         OSError("spawn failed"),
+        # Cut short: QEMU may still come up on the overlay, so that has to stay.
         subprocess.TimeoutExpired(cmd="qemu", timeout=30),
         UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid"),
     ],
 )
-async def test_daemonize_run_exception_removes_overlay_without_pkill(
+async def test_daemonize_run_exception_keeps_only_an_overlay_that_may_be_in_use(
     runtime, monkeypatch, launches, tmp_path, exc
 ):
     real_run = qemu.subprocess.run
@@ -359,7 +388,7 @@ async def test_daemonize_run_exception_removes_overlay_without_pkill(
     with pytest.raises(type(exc)):
         await runtime.start(_layered(tmp_path), "vm")
 
-    assert not (tmp_path / "ovl" / "vm.q").exists()
+    assert (tmp_path / "ovl" / "vm.q").exists() != isinstance(exc, OSError)
     assert not _stop_commands(launches)
     assert (tmp_path / "base.qcow2").read_bytes() == b"caller data"
 
@@ -1451,56 +1480,35 @@ async def test_baremetal_popen_concurrent_first_wins_second_fails_keeps_first_pr
     assert rt._session_disks == {}
 
 
-async def test_cross_backend_native_to_legacy_with_stale_native_state_routes_and_cleans_up(
+async def test_a_legacy_vm_does_not_take_the_name_of_a_native_sandbox(
     runtime, monkeypatch, launches, tmp_path
 ):
     monkeypatch.delenv("CUA_SANDBOX_LEGACY_QEMU", raising=False)
-    _patch_uuid_tokens(monkeypatch, "12121212" * 4, "56565656" * 4)
     deleted = _patch_native_sdk(monkeypatch)
-    states: dict[str, dict] = {
-        "vm": {"name": "vm", "runtime_type": "qemu", "services": {"env": 3211}},
-        "vm-direct": {"name": "vm-direct", "runtime_type": "qemu", "services": {"env": 3211}},
-    }
+    states: dict[str, dict] = {}
     monkeypatch.setattr(sandbox_state, "load", lambda name: states.get(name))
     monkeypatch.setattr(sandbox_state, "delete", lambda name: states.pop(name, None))
 
     native_img = Image.from_file(str(_disk(tmp_path / "linux.qcow2")), os_type="linux").run("true")
-    android_disk = _disk(tmp_path / "android.qcow2")
-    legacy_layered = Image.from_file(str(android_disk), os_type="android").run("true")
-    ovl_native = tmp_path / "ovl" / "vm.q"
-    ovl_legacy = tmp_path / "ovl" / "vm-12121212.q"
+    android_disk = Image.from_file(str(_disk(tmp_path / "android.qcow2")), os_type="android")
+    native_overlay = tmp_path / "ovl" / "vm.q"
 
     await runtime.start(native_img, "vm")
-    assert ovl_native.exists()
+    states["vm"] = {"name": "vm", "runtime_type": "qemu", "services": {"env": 3211}}
 
-    # Unstopped native -> legacy ephemeral=True leaves native state intact on disk.
-    await runtime.start(legacy_layered, "vm", ephemeral=True)
-    assert ovl_legacy.exists()
-    assert sandbox_state.load("vm") is not None
-
+    # Stopping a second VM of that name would delete the disk of the first.
     launches.clear()
+    for image in (android_disk.run("true"), android_disk):
+        with pytest.raises(RuntimeError, match="'vm' already exists"):
+            await runtime.start(image, "vm", ephemeral=True)
+    assert launches == [] and deleted == []
+    assert [p.name for p in native_overlay.parent.iterdir()] == ["vm.q"]
+    assert "vm" in states
+
+    # stop() still goes to the backend that has the sandbox.
     await runtime.stop("vm")
-    assert deleted == []
-    assert _stop_commands(launches)
-    assert not ovl_legacy.exists()
-    assert not ovl_native.exists()
-    assert runtime._session_disks == {}
-    assert runtime._retired_session_disks == {}
-    assert runtime._native._session_disks == {}
-    assert runtime._native._retired_session_disks == {}
-    assert "vm" not in runtime._legacy_names
-
-    # A caller's disk without layers (no Popen entry) also overrides stale state.
-    launches.clear()
-    await runtime.start(Image.from_file(str(android_disk), os_type="android"), "vm-direct")
-    ovl_direct = runtime._session_disks["vm-direct"]
-    assert ovl_direct.exists() and ovl_direct != android_disk
-    assert "vm-direct" not in runtime._processes
-    await runtime.stop("vm-direct")
-    assert deleted == []
-    assert _stop_commands(launches)
-    assert android_disk.read_bytes() == b"caller data" and not ovl_direct.exists()
-    assert "vm-direct" not in runtime._legacy_names
+    assert deleted == ["vm"]
+    assert not native_overlay.exists()
 
 
 async def test_cross_backend_unstopped_legacy_to_native_cleans_up_both_overlays(

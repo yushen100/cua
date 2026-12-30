@@ -10,7 +10,9 @@ from ._help import examples
 
 import base64
 import hmac
+import io
 import json
+import math
 import os
 import re
 import secrets
@@ -37,6 +39,26 @@ GREY = "\033[90m"
 #: The only web origin that may read a served trajectory.
 VIEWER_ORIGIN = "https://cua.ai"
 HTML = "text/html; charset=utf-8"
+CSS = "text/css; charset=utf-8"
+JAVASCRIPT = "text/javascript; charset=utf-8"
+
+#: Sent on every response. Traces are untrusted and private: only the server's
+#: own files run, and nothing on the page can reach another host.
+CONTENT_SECURITY_POLICY = "; ".join(
+    (
+        "default-src 'none'",
+        "script-src 'self'",
+        "style-src 'self'",
+        "img-src 'self' data: blob:",
+        "connect-src 'self'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "form-action 'none'",
+        "frame-ancestors 'none'",
+    )
+)
+
+_WWW = Path(__file__).resolve().parents[2] / "www"
 
 
 class _TraceServer(ThreadingHTTPServer):
@@ -63,7 +85,15 @@ class _TraceServer(ThreadingHTTPServer):
         return self.server_address[1]
 
     def url(self, name: str = "") -> str:
-        return f"http://127.0.0.1:{self.port}/{urllib.parse.quote(name)}?token={self.token}"
+        return f"http://127.0.0.1:{self.port}/{self.relative_url(name)}"
+
+    def relative_url(self, name: str) -> str:
+        return f"{urllib.parse.quote(name)}?token={self.token}"
+
+    def add_asset(self, name: str, content_type: str) -> str:
+        """Serve a packaged ``www`` file; returns its URL relative to the index page."""
+        self.files[name] = (content_type, _WWW / name)
+        return self.relative_url(name)
 
     def is_local_host(self, host: str) -> bool:
         names = ("127.0.0.1", "localhost")
@@ -79,13 +109,18 @@ class _TraceServer(ThreadingHTTPServer):
 class _TraceHandler(BaseHTTPRequestHandler):
     server: _TraceServer
 
+    def end_headers(self) -> None:
+        # Here rather than in _reply, so http.server's own error pages carry them too.
+        self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        super().end_headers()
+
     def _reply(self, status: int, body: bytes = b"", content_type: str = "text/plain") -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Vary", "Origin")
         origin = self.server.viewer_origin
         origins = self.headers.get_all("Origin") or []
@@ -155,48 +190,51 @@ def _variant_trace_dir(task_dir: Path, variant: int) -> Optional[Path]:
     return found[0] if len(found) == 1 else None
 
 
-def _resolve_trace_path(identifier: str) -> Optional[Path]:
-    """Resolve a run_id or session_id to a trace path.
+def _parse_task_dir(name: str) -> Optional[Tuple[str, int, int]]:
+    """``(task, variant, attempt)`` of a ``<task>_v<variant>[_a<attempt>]`` directory."""
+    match = re.fullmatch(r"(.+)_v(\d+)(?:_a(\d+))?", name)
+    return (match[1], int(match[2]), int(match[3] or 0)) if match else None
 
-    Args:
-        identifier: Either a run_id (8 chars) or session_id (task-<run_id>-<task>-v<variant>)
 
-    Returns:
-        Path to the trace directory, or None if not found
-    """
-    runs_dir = _get_runs_dir()
-
-    # Check if it's a session_id (contains "task-")
-    if identifier.startswith("task-"):
-        # Parse session_id: task-<run_id>-<task_name>-v<variant>
-        parts = identifier.split(
-            "-", 2
-        )  # Split into ["task", "<run_id>", "<task_name>-v<variant>"]
-        if len(parts) < 3:
-            return None
-
-        run_id = parts[1]
-        task_variant = parts[2]  # e.g., "click-button-v0" or could have dashes in task name
-
-        # Find the variant number (last -v<N>)
-        import re
-
-        match = re.match(r"(.+)-v(\d+)$", task_variant)
-        if not match:
-            return None
-
-        task_name = match.group(1)
-        variant = match.group(2)
-
-        # Build path: <runs_dir>/<run_id>/<task_name>_v<variant>/task_<variant>_trace
-        task_dir = runs_dir / run_id / f"{task_name}_v{variant}"
-        return _variant_trace_dir(task_dir, int(variant))
-    else:
-        # Assume it's a run_id - just check if the directory exists
-        run_dir = runs_dir / identifier
-        if run_dir.exists():
-            return run_dir
+def _session_id(run_id: str, task_dir_name: str) -> Optional[str]:
+    """The session id ``cb run`` gave the variant of an output directory."""
+    parsed = _parse_task_dir(task_dir_name)
+    if parsed is None:
         return None
+    task, variant, attempt = parsed
+    return f"task-{run_id}-{task}-v{variant}" + (f"-a{attempt}" if attempt else "")
+
+
+def _resolve_trace_path(identifier: str) -> Optional[Path]:
+    """The trace directory of a session id, or the run directory of a run id.
+
+    Recorded sessions know their output directory, wherever ``--output-dir``
+    put it. Runs that are no longer recorded are looked up in the runs directory.
+    """
+    from cua_bench.sessions import get_session, list_sessions
+
+    session = get_session(identifier)
+    if session and session.get("output_dir"):
+        trace = _variant_trace_dir(Path(session["output_dir"]), int(session.get("task_index") or 0))
+        if trace is not None:
+            return trace
+    for session in list_sessions():
+        if session.get("run_id") == identifier and session.get("output_dir"):
+            run_dir = Path(session["output_dir"]).parent
+            if run_dir.is_dir():
+                return run_dir
+
+    runs_dir = _get_runs_dir()
+    if identifier.startswith("task-"):
+        # Run ids and task names may both hold dashes: compare whole ids.
+        for run_dir in sorted(runs_dir.glob("*/")):
+            if not identifier.startswith(f"task-{run_dir.name}-"):
+                continue
+            for task_dir in sorted(run_dir.iterdir()):
+                if _session_id(run_dir.name, task_dir.name) == identifier:
+                    return _variant_trace_dir(task_dir, _parse_task_dir(task_dir.name)[1])
+    run_dir = runs_dir / identifier
+    return run_dir if run_dir.is_dir() else None
 
 
 def _collect_run_traces(run_dir: Path) -> List[Tuple[str, Path]]:
@@ -212,14 +250,14 @@ def _collect_run_traces(run_dir: Path) -> List[Tuple[str, Path]]:
     if not run_dir.exists():
         return traces
 
-    # Each task variant directory is named <task_name>_v<variant>
+    # One directory per variant and attempt: <task_name>_v<variant>[_a<attempt>]
     for task_dir in sorted(run_dir.iterdir()):
         if not task_dir.is_dir():
             continue
 
         # The episode writes task_<variant>_trace (older runs: task_0_trace)
-        match = re.search(r"_v(\d+)$", task_dir.name)
-        trace_dir = _variant_trace_dir(task_dir, int(match.group(1)) if match else 0)
+        parsed = _parse_task_dir(task_dir.name)
+        trace_dir = _variant_trace_dir(task_dir, parsed[1] if parsed else 0)
         if trace_dir is not None:
             try:
                 # Verify it's a valid trace dataset
@@ -305,6 +343,66 @@ def _html_attr_escape(s: str) -> str:
     return s.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _script_json(value: Any) -> str:
+    """JSON that is safe as the text of a ``<script type="application/json">``.
+
+    ASCII output escapes U+2028/U+2029; escaping the markup characters means no
+    value can close the script element or open a comment.
+    """
+    text = json.dumps(value, allow_nan=False)
+    return text.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+
+
+def _finite(value: Any) -> Any:
+    """``value`` with NaN and infinities as strings: browsers reject them in JSON."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _finite(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_finite(item) for item in value]
+    return value
+
+
+def _fill_template(template: str, values: Dict[str, str]) -> str:
+    """Fill ``__NAME__`` placeholders in one pass, so values are never rescanned."""
+    return re.sub(r"__([A-Z]+(?:_[A-Z]+)*)__", lambda match: values[match[1]], template)
+
+
+def _image_data_url(img: Any) -> Optional[str]:
+    """A ``data:`` URL for one ``data_images`` entry, or None if it holds no image."""
+    data = None
+    if hasattr(img, "save"):
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        data = buf.getvalue()
+    elif isinstance(img, dict):
+        data = img.get("bytes")
+        path = img.get("path")
+        if not data and path and Path(path).exists():
+            data = Path(path).read_bytes()
+    if not data:
+        return None
+    return "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+
+
+def _render_view(httpd: _TraceServer, path: Path, rows: List[dict]) -> str:
+    """The trace viewer page for ``rows``, with its assets registered on ``httpd``."""
+    template = (_WWW / "trace_viewer.html").read_text(encoding="utf-8")
+    return _fill_template(
+        template,
+        {
+            "STYLE_URL": _html_attr_escape(httpd.add_asset("trace_viewer.css", CSS)),
+            "SCRIPT_URL": _html_attr_escape(httpd.add_asset("trace_viewer.js", JAVASCRIPT)),
+            "TRACE_DATA": _script_json({"name": path.name, "path": str(path)}),
+            "TRACE_ROWS": "\n".join(
+                f'<script type="application/json" class="trace-row">{_script_json(row)}</script>'
+                for row in rows
+            ),
+        },
+    )
+
+
 def cmd_view(args) -> int:
     """View a trace via an in-memory HTTP server."""
     identifier = args.identifier
@@ -336,12 +434,9 @@ def cmd_view(args) -> int:
                 f"{YELLOW}Run contains {len(traces)} traces. Specify a session_id to view a specific trace:{RESET}"
             )
             for name, _ in traces[:5]:
-                session_id = f"task-{identifier}-{name.replace('_v', '-v')}"
-                print(f"  cb trace view {session_id}")
+                print(f"  cb trace view {_session_id(identifier, name) or name}")
             if len(traces) > 5:
                 print(f"  {GREY}... and {len(traces) - 5} more{RESET}")
-            print(f"\n{GREY}Or use grid to view all:{RESET}")
-            print(f"  cb trace grid {identifier}")
             return 1
 
     path = trace_path
@@ -355,104 +450,28 @@ def cmd_view(args) -> int:
     except Exception:
         pass
 
-    rows: List[str] = []
-    row_meta: List[dict] = []
-    row_data: List[dict] = []
-
-    for i, row in enumerate(ds):
-        imgs_html: List[str] = []
-        imgs = row.get("data_images") or []
-        for j, img in enumerate(imgs):
+    rows: List[dict] = []
+    for row in ds:
+        images: List[str] = []
+        for img in row.get("data_images") or []:
             try:
-                if hasattr(img, "save"):
-                    import io
-
-                    buf = io.BytesIO()
-                    img.save(buf, format="PNG")
-                    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-                    imgs_html.append(
-                        f'<div class="img-container"><img class="trace-img" data-row="{i}" data-img="{j}" src="data:image/png;base64,{b64}" style="max-width:300px; max-height:300px; cursor: zoom-in;"/></div>'
-                    )
-                elif isinstance(img, dict):
-                    data = img.get("bytes")
-                    if data:
-                        b64 = base64.b64encode(data).decode("ascii")
-                        imgs_html.append(
-                            f'<div class="img-container"><img class="trace-img" data-row="{i}" data-img="{j}" src="data:image/png;base64,{b64}" style="max-width:300px; max-height:300px; cursor: zoom-in;"/></div>'
-                        )
-                    else:
-                        pth = img.get("path")
-                        if pth and Path(pth).exists():
-                            data = Path(pth).read_bytes()
-                            b64 = base64.b64encode(data).decode("ascii")
-                            imgs_html.append(
-                                f'<div class="img-container"><img class="trace-img" data-row="{i}" data-img="{j}" src="data:image/png;base64,{b64}" style="max-width:300px; max-height:300px; cursor: zoom-in;"/></div>'
-                            )
+                src = _image_data_url(img)
             except Exception:
                 continue
+            if src:
+                images.append(src)
 
-        meta = {
-            "event_name": row.get("event_name"),
-            "timestamp": row.get("timestamp"),
-            "trajectory_id": row.get("trajectory_id"),
-        }
-        row_meta.append(
-            {
-                "timestamp": meta["timestamp"],
-                "trajectory_id": meta["trajectory_id"],
-            }
-        )
+        data = row.get("data_json")
+        try:
+            data = _finite(json.loads(data) if isinstance(data, str) else data)
+        except (ValueError, RecursionError):
+            data = str(data)  # Not JSON, or nested too deeply: shown as text.
 
-        data_json = row.get("data_json")
-        parsed_data: Any
-        if isinstance(data_json, (dict, list)):
-            parsed_data = data_json
-        elif isinstance(data_json, str):
-            try:
-                parsed_data = json.loads(data_json)
-            except Exception:
-                parsed_data = data_json
-        else:
-            parsed_data = data_json
-
-        row_data.append(parsed_data if isinstance(parsed_data, dict) else {})
-        data_str = (
-            json.dumps(parsed_data, ensure_ascii=False, indent=2)
-            if not isinstance(parsed_data, str)
-            else str(parsed_data)
-        )
-
-        rows.append(
-            """
-            <tr>
-              <td>
-                <andypf-json-viewer indent="2" expanded="3" theme="monokai" show-data-types="true" show-toolbar="false" expand-icon-type="arrow" show-copy="true" show-size="true" data="{meta_json}"></andypf-json-viewer>
-              </td>
-              <td>
-                <andypf-json-viewer indent="2" expanded="3" theme="monokai" show-data-types="true" show-toolbar="false" expand-icon-type="arrow" show-copy="true" show-size="true" data="{data}"></andypf-json-viewer>
-              </td>
-              <td>{images}</td>
-            </tr>
-            """.format(
-                meta_json=_html_attr_escape(json.dumps(meta, ensure_ascii=False)),
-                data=_html_attr_escape(data_str),
-                images="<br/>".join(imgs_html) if imgs_html else "",
-            )
-        )
-
-    template_path = Path(__file__).resolve().parents[2] / "www" / "trace_viewer.html"
-    html_template = template_path.read_text(encoding="utf-8")
-    row_data_b64 = base64.b64encode(json.dumps(row_data).encode("utf-8")).decode("ascii")
-
-    html = (
-        html_template.replace("__PATH_NAME__", str(path.name))
-        .replace("__PATH__", str(path))
-        .replace("__ROWS__", "".join(rows))
-        .replace("__ROW_META__", json.dumps(row_meta))
-        .replace("__ROW_DATA__", f'"{row_data_b64}"')
-    )
+        meta = {key: _finite(row.get(key)) for key in ("event_name", "timestamp", "trajectory_id")}
+        rows.append({"meta": meta, "data": data, "images": images})
 
     httpd = _TraceServer()
+    html = _render_view(httpd, path, rows)
     httpd.files[""] = (HTML, html.encode("utf-8"))
     url = httpd.url()
 
@@ -567,21 +586,14 @@ def cmd_traj(args) -> int:
         <a class="btn" href="{_html_attr_escape(viewer_url)}" target="_blank" rel="noreferrer">Open Viewer</a>
       </div>"""
 
+        style_url = httpd.add_asset("trajectory_index.css", CSS)
         index_html = f"""<!doctype html>
 <html>
 <head>
   <meta charset="utf-8"/>
   <title>Trajectories \u2014 Run {_html_escape(identifier)}</title>
-  <style>
-    body{{margin:24px;background:#0e0e0c;color:#e5e7eb;font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,Cantarell,Noto Sans,Helvetica Neue,Arial;}}
-    h1{{font-size:18px;margin:0 0 16px 0;font-weight:600;}}
-    .list{{display:flex;flex-direction:column;gap:8px;}}
-    .item{{background:#1b1b18;border:1px solid #333;border-radius:6px;padding:14px 16px;display:flex;align-items:center;justify-content:space-between;}}
-    .item-name{{font-weight:600;margin-bottom:3px;}}
-    .item-meta{{color:#94a3b8;font-size:12px;}}
-    .btn{{background:#2563eb;color:#fff;border:none;border-radius:5px;padding:8px 14px;cursor:pointer;font-size:13px;text-decoration:none;display:inline-block;}}
-    .btn:hover{{background:#1d4ed8;}}
-  </style>
+  <link rel="icon" href="data:,"/>
+  <link rel="stylesheet" href="{_html_attr_escape(style_url)}"/>
 </head>
 <body>
   <h1>Trajectories \u2014 Run {_html_escape(identifier)}</h1>

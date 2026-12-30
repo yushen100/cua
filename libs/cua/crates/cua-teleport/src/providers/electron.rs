@@ -200,14 +200,19 @@ impl ExportProvider for ElectronProvider {
                     items.push(item(pretty(name), &rel(name), bytes, *sensitive, checked));
                 }
             }
-            for name in self.app.extra {
+            for name in self.app.extra_files {
+                let disk = dir.join(name);
+                if disk.is_file() {
+                    let bytes = file_len(&disk);
+                    total += bytes;
+                    let sensitive = holds_sign_in(name);
+                    items.push(item(pretty(name), &rel(name), bytes, sensitive, true));
+                }
+            }
+            for name in self.app.extra_dirs {
                 let disk = dir.join(name);
                 if disk.is_dir() {
                     let bytes = dir_len(&disk);
-                    total += bytes;
-                    items.push(item(pretty(name), &rel(name), bytes, false, true));
-                } else if disk.is_file() {
-                    let bytes = file_len(&disk);
                     total += bytes;
                     items.push(item(pretty(name), &rel(name), bytes, false, true));
                 }
@@ -219,13 +224,10 @@ impl ExportProvider for ElectronProvider {
         if let Some(home) = self.source_home() {
             for name in self.app.home_extra {
                 let disk = home.join(name);
-                let bytes = if disk.is_dir() {
-                    dir_len(&disk)
-                } else if disk.is_file() {
-                    file_len(&disk)
-                } else {
+                if !disk.is_file() {
                     continue;
-                };
+                }
+                let bytes = file_len(&disk);
                 total += bytes;
                 items.push(item(pretty(name), &home_rel(name), bytes, true, true));
             }
@@ -333,27 +335,25 @@ impl ExportProvider for ElectronProvider {
                 }
             }
         }
-        for name in self.app.extra {
-            if wants(&rel(name)) {
-                let disk = dir.join(name);
-                if disk.is_dir() {
-                    add_dir_recursive(&mut writer, &disk, &rel(name))?;
-                } else if disk.is_file() {
-                    add_file_best_effort(&mut writer, &disk, &rel(name))?;
-                }
+        for name in self.app.extra_files {
+            let disk = dir.join(name);
+            if wants(&rel(name)) && disk.is_file() {
+                add_file_best_effort(&mut writer, &disk, &rel(name))?;
+            }
+        }
+        for name in self.app.extra_dirs {
+            let disk = dir.join(name);
+            if wants(&rel(name)) && disk.is_dir() {
+                add_dir_recursive(&mut writer, &disk, &rel(name))?;
             }
         }
 
         // `$HOME`-relative payloads (e.g. Unity Hub's `~/.plastic4` UVCS creds).
         if let Some(home) = self.source_home() {
             for name in self.app.home_extra {
-                if wants(&home_rel(name)) {
-                    let disk = home.join(name);
-                    if disk.is_dir() {
-                        add_dir_recursive(&mut writer, &disk, &home_rel(name))?;
-                    } else if disk.is_file() {
-                        add_file_best_effort(&mut writer, &disk, &home_rel(name))?;
-                    }
+                let disk = home.join(name);
+                if wants(&home_rel(name)) && disk.is_file() {
+                    add_file_best_effort(&mut writer, &disk, &home_rel(name))?;
                 }
             }
         }
@@ -455,6 +455,12 @@ impl ElectronProvider {
         }
         Ok(())
     }
+}
+
+/// Whether an [`ElectronApp::extra`] file is a sign-in: Unity Hub's account
+/// database and its sidecars. Sensitive items need the user's authorization.
+fn holds_sign_in(extra: &str) -> bool {
+    extra.starts_with("accounts.db")
 }
 
 fn pretty(name: &str) -> &str {
@@ -578,6 +584,12 @@ mod tests {
             .expect("UVCS credentials listed in the manifest");
         assert!(creds.sensitive, "UVCS credentials must be marked sensitive");
         assert_eq!(creds.label, "Unity Version Control sign-in token");
+        let account = m
+            .items
+            .iter()
+            .find(|i| i.rel_path == "electron/accounts.db")
+            .expect("the account database is listed");
+        assert!(account.sensitive, "the signed-in account is a secret");
 
         let mut bundle = Vec::new();
         provider
@@ -754,6 +766,58 @@ mod tests {
             vec![rel("Cookies")],
             "only checked cookies: {paths:?}"
         );
+    }
+
+    /// On Linux an app's key is in the keyring under the app's own name; Chrome's
+    /// key, which may be there too, opens none of its cookies.
+    #[test]
+    fn structured_slack_on_linux_uses_slacks_own_keyring_key() {
+        use crate::host::{FakeHost, HostOutput};
+        use cua_teleport_bundle::chromium_crypto as crypto;
+        let home = tempfile::tempdir().unwrap();
+        let user_data = home.path().join(".config/Slack");
+        std::fs::create_dir_all(&user_data).unwrap();
+        let key = crypto::derive_key(b"Slack-key", crypto::LINUX_V11_PBKDF2_ROUNDS);
+        let mut encrypted_value = crypto::encrypt_v10(&key, b"xoxd-session");
+        encrypted_value[..3].copy_from_slice(b"v11");
+        crate::browser_cookies::write_network_cookies_db_for_tests(
+            &user_data,
+            &[crate::browser_cookies::TestCookieRow {
+                host_key: ".slack.com",
+                name: "d",
+                encrypted_value,
+                path: "/",
+                expires_utc: 0,
+                is_secure: true,
+                is_httponly: true,
+                samesite: 0,
+            }],
+        )
+        .unwrap();
+        let host =
+            FakeHost::new().with_responder(|c| Ok(HostOutput::ok(format!("{}-key\n", c.args[2]))));
+        let app = AppRef {
+            app_id: "slack".into(),
+            display_name: "Slack".into(),
+            platform: Platform::Linux,
+        };
+        let mut buf = Vec::new();
+        ElectronProvider::slack()
+            .structured()
+            .with_home(home.path())
+            .with_host(Arc::new(host))
+            .capture_selected(&app, TransferScope::FullProfile, None, &mut buf)
+            .unwrap();
+        let entries = BundleReader::open(Cursor::new(buf))
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let cookies = entries
+            .iter()
+            .find(|e| e.rel_path == cua_teleport_bundle::cookies::COOKIES_ENTRY)
+            .unwrap();
+        let cookies = cua_teleport_bundle::cookies::parse(&cookies.bytes);
+        assert_eq!(cookies[0].value, b"xoxd-session");
     }
 
     /// Chromium underneath: structured, the cookies travel decrypted in the

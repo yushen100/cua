@@ -14,7 +14,8 @@
 // and it never needs more than the handles it is given).
 import type { SpaceCreateOptions, SpaceLike, SpacesLike } from "../native/index.js"
 import { SpacesError, type SpacesErrorOptions, toSpacesError, wrapErrors } from "./errors.js"
-import { type AgentStatus, type StateEvent, type ThreadEvent, type ThreadStatus, TranscriptAdapter } from "./events.js"
+import { type AgentStatus, type ThreadEvent, type ThreadStatus, TranscriptAdapter } from "./events.js"
+import { timerDelay } from "./timer.js"
 
 /** Agent CLIs the Spaces runtime can start (the contract's `AGENT_IDS`). */
 export type AgentId =
@@ -126,6 +127,8 @@ export interface Turn {
 export class SpaceTurnLock {
   private tail: Promise<void> = Promise.resolve()
   private activeTurn: string | null = null
+  /** The last turn queued, until it releases the Space. */
+  private lastTurn: { id: string } | null = null
 
   /** The turn currently holding the Space, or null. */
   get active(): string | null {
@@ -134,7 +137,9 @@ export class SpaceTurnLock {
 
   /** Queues `turnId` now (call order, not scheduling order). */
   enqueue(turnId: string): { waitingBehind: string | null; acquired: Promise<() => void> } {
-    const waitingBehind = this.activeTurn
+    const waitingBehind = this.lastTurn?.id ?? null
+    const turn = { id: turnId }
+    this.lastTurn = turn
     let open!: () => void
     const gate = new Promise<void>((resolve) => {
       open = resolve
@@ -146,19 +151,20 @@ export class SpaceTurnLock {
       () => gate,
     )
     const acquired = previous.then(
-      () => this.take(turnId, open),
-      () => this.take(turnId, open),
+      () => this.take(turn, open),
+      () => this.take(turn, open),
     )
     return { waitingBehind, acquired }
   }
 
-  private take(turnId: string, open: () => void): () => void {
-    this.activeTurn = turnId
+  private take(turn: { id: string }, open: () => void): () => void {
+    this.activeTurn = turn.id
     let released = false
     return () => {
       if (released) return
       released = true
-      if (this.activeTurn === turnId) this.activeTurn = null
+      this.activeTurn = null
+      if (this.lastTurn === turn) this.lastTurn = null
       open()
     }
   }
@@ -237,15 +243,22 @@ export async function startThread(spaces: SpacesLike, options: StartThreadOption
     if (placement.type === "shared") {
       return start(typeof placement.space === "string" ? await spaces.space(placement.space) : placement.space)
     }
-    const created = await spaces.create({
-      image: placement.image,
-      on: placement.on,
-      kind: placement.kind,
-      runtime: placement.runtime,
-      name: undefined,
+    // Written out, not `SpaceCreateOptions.create()`, which would load the native library. No cast:
+    // the binding fails on a missing required field, so the type has to catch one.
+    const request: SpaceCreateOptions = {
       wait: true,
       reuse: false,
-    } as unknown as SpaceCreateOptions)
+      env: new Map(),
+      services: new Map(),
+      durable: false,
+      volumes: [],
+      labels: new Map(),
+    }
+    if (placement.image !== undefined) request.image = placement.image
+    if (placement.on !== undefined) request.on = placement.on
+    if (placement.kind !== undefined) request.kind = placement.kind
+    if (placement.runtime !== undefined) request.runtime = placement.runtime
+    const created = await spaces.create(request)
     const spaceId = created.space?.id ?? created.pendingId
     if (!spaceId) throw SpacesError.protocol("the Space did not become ready")
     // Until the Thread is returned, nobody else can delete this Space.
@@ -273,7 +286,8 @@ export async function adoptThread(spaces: SpacesLike, spaceId: string, runId: st
       agent: status.agent as AgentId,
       space,
       spaces,
-      isolation: "space",
+      // The run record does not say whether other threads use the Space too.
+      isolation: "none",
       deleteOnClose: false,
     })
   })
@@ -294,7 +308,7 @@ export class Thread {
   readonly runId: string
   readonly agent: AgentId
   readonly space: SpaceLike
-  /** `space` when the thread has its Space to itself, `none` when shared. */
+  /** `space` when the thread has its Space to itself, `none` when shared or, for an adopted run, not known. */
   readonly isolation: "space" | "none"
   readonly label: string | undefined
   /** Preparation steps the runtime could not complete, named. */
@@ -380,25 +394,16 @@ export class Thread {
     const maxPolls = options.maxPolls ?? 600
     const interval = options.intervalMs ?? 1000
     let last: AgentStatus | undefined
-    let seq = 0
     for (let poll = 0; poll < maxPolls; poll++) {
       if (options.signal?.aborted) return
       const s = await this.status(options.tail ?? 200)
       for (const event of this.adapter.ingest(s.transcript)) yield event
       if (s.status !== last) {
         last = s.status
-        const state: StateEvent = {
-          kind: "state",
-          state: s.status,
-          reason: s.reason,
-          seq: 1_000_000 + seq++,
-          observedAt: new Date().toISOString(),
-          derived: false,
-        }
-        yield state
+        yield this.adapter.state(s.status, s.reason)
       }
       if (SETTLED.has(s.status)) return
-      await new Promise((r) => setTimeout(r, interval))
+      await pause(interval, options.signal)
     }
   }
 
@@ -408,11 +413,35 @@ export class Thread {
     return { stopped: r.ok, reason: r.reason }
   }
 
-  /** Stops the run and deletes a dedicated Space created for it. */
+  /**
+   * Stops the run and deletes a dedicated Space created for it. When the Space
+   * stays, this rejects unless the run was seen to stop: the agent would
+   * otherwise keep working in it unnoticed.
+   */
   async close(): Promise<void> {
-    await this.stop().catch(() => undefined)
-    if (this.deleteOnClose) await wrapErrors(() => this.spaces.delete_(this.space.id()))
+    if (this.deleteOnClose) {
+      // The delete ends the run whether or not it could be stopped first.
+      await this.stop().catch(() => undefined)
+      await wrapErrors(() => this.spaces.delete_(this.space.id()))
+      return
+    }
+    const { stopped, reason } = await this.stop()
+    if (!stopped) throw SpacesError.protocol(`${this.runId} may still be running: ${reason}`)
   }
+}
+
+/** Waits `ms`, or until `signal` aborts. */
+function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener("abort", done)
+      resolve()
+    }
+    const timer = setTimeout(done, timerDelay(ms))
+    if (signal?.aborted) done()
+    else signal?.addEventListener("abort", done, { once: true })
+  })
 }
 
 function asStatus(value: string): AgentStatus {
