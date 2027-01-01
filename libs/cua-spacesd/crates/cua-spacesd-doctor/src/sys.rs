@@ -8,6 +8,8 @@
 use std::path::Path;
 use std::time::Duration;
 
+use cua_spacesd_server::services::volume::unescape_mountinfo;
+
 /// Largest file or command output the doctor reads.
 pub const MAX_READ_BYTES: usize = 1024 * 1024;
 
@@ -249,21 +251,17 @@ pub fn parse_mountinfo(text: &str) -> Vec<Mount> {
     text.lines()
         .filter_map(|line| {
             let (left, right) = line.split_once(" - ")?;
-            let point = left.split_whitespace().nth(4)?.to_owned();
+            let point = left.split_whitespace().nth(4)?;
             let mut right = right.split_whitespace();
             let fstype = right.next()?.to_owned();
             let source = right.next().unwrap_or_default().to_owned();
             Some(Mount {
-                point: unescape_mount(&point),
+                point: unescape_mountinfo(point),
                 fstype,
                 source,
             })
         })
         .collect()
-}
-
-fn unescape_mount(point: &str) -> String {
-    point.replace("\\040", " ")
 }
 
 /// The visible mount at exactly `point`, if any.
@@ -466,9 +464,11 @@ async fn run(
 ) -> std::io::Result<Local> {
     let mut command = tokio::process::Command::new(program);
     if scrub {
-        for var in cua_spacesd_server::process::spawn::SCRUBBED_ENV {
+        for var in cua_spacesd_server::secrets::ENV_VARS {
             command.env_remove(var);
         }
+    } else {
+        command.envs(cua_spacesd_server::secrets::held());
     }
     command
         .args(args)
@@ -613,6 +613,17 @@ mod tests {
         assert_eq!(visible.fstype, "tmpfs");
     }
 
+    #[test]
+    fn mountinfo_points_are_fully_unescaped() {
+        let text = "\
+40 1 0:50 / /mnt/a\\134b rw - ext4 /dev/vda1 rw
+41 1 0:51 / /mnt/a\\011b\\012c rw - ext4 /dev/vda2 rw
+42 1 0:52 / /mnt/a\\134040b rw - ext4 /dev/vda3 rw
+";
+        let points: Vec<String> = parse_mountinfo(text).into_iter().map(|m| m.point).collect();
+        assert_eq!(points, ["/mnt/a\\b", "/mnt/a\tb\nc", "/mnt/a\\040b"]);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn local_commands_are_bounded() {
@@ -702,12 +713,7 @@ mod tests {
     #[tokio::test]
     async fn probes_do_not_inherit_the_token() {
         // No other test in this crate reads these variables.
-        let vars = [
-            "CUA_ENV_TOKEN",
-            "CUA_SPACESD_TOKEN",
-            "CUA_GUESTD_TOKEN",
-            "CUA_RELAY_TOKEN",
-        ];
+        let vars = cua_spacesd_server::secrets::ENV_VARS;
         let script: String = vars
             .iter()
             .map(|v| format!("echo ${{{v}-unset}};"))
@@ -718,11 +724,15 @@ mod tests {
         }
         let probe = run_local("sh", &echo, &[], Duration::from_secs(5)).await;
         let kept = run_local_keeping_token("sh", &echo, Duration::from_secs(5)).await;
-        for var in vars {
-            std::env::remove_var(var);
-        }
+        // As in the daemon, which holds them outside its environment.
+        cua_spacesd_server::secrets::take();
+        let kept_by_daemon = run_local_keeping_token("sh", &echo, Duration::from_secs(5)).await;
         assert_eq!(probe.unwrap().stdout, "unset\n".repeat(vars.len()));
         assert_eq!(kept.unwrap().stdout, "probe-token\n".repeat(vars.len()));
+        assert_eq!(
+            kept_by_daemon.unwrap().stdout,
+            "probe-token\n".repeat(vars.len())
+        );
     }
 
     #[cfg(unix)]

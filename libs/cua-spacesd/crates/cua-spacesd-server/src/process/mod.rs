@@ -4,6 +4,7 @@
 //! `ProcessService`: detached, reattachable processes with a bounded
 //! scrollback ring, PTYs, sequenced input, signals and exit retention.
 
+pub mod command_line;
 #[cfg(windows)]
 mod conpty;
 pub mod ledger;
@@ -128,7 +129,6 @@ pub struct ProcessEntry {
     end: Mutex<Option<(ProcessEnd, Instant)>>,
     /// Set as the process is reaped, which is before `end` is: its pid may
     /// belong to another process from then on.
-    #[cfg(unix)]
     reaped: Mutex<bool>,
     attached: AtomicU32,
     timed_out: AtomicBool,
@@ -270,7 +270,6 @@ impl ProcessEntry {
 
     /// Runs `wait`, which reaps the process, and sets `reaped` in the same
     /// step, so a signal is sent either before it or not at all.
-    #[cfg(unix)]
     async fn reap<T>(&self, wait: impl std::future::Future<Output = T>) -> T {
         let mut wait = std::pin::pin!(wait);
         std::future::poll_fn(|cx| {
@@ -280,6 +279,16 @@ impl ProcessEntry {
             polled
         })
         .await
+    }
+
+    /// Marks the process as timed out, unless it has ended already: its output
+    /// can still be draining then, for something it left running.
+    fn time_out(&self) -> bool {
+        let reaped = self.reaped.lock().expect("reaped lock");
+        if !*reaped {
+            self.timed_out.store(true, Ordering::SeqCst);
+        }
+        !*reaped
     }
 
     /// Sends `signal` to the process or its group. The process itself is not
@@ -383,7 +392,11 @@ impl ProcessEntry {
 /// Registry of managed processes.
 pub struct ProcessManager {
     ctx: ServerContext,
+    /// Held briefly: calls take it on the runtime's workers.
     entries: Mutex<Vec<Arc<ProcessEntry>>>,
+    /// Held by one start at a time, from its checks until its process is in
+    /// `entries`. Taken before `entries`, and only on a blocking thread.
+    starting: Mutex<()>,
     next_id: AtomicU64,
     /// The exec ledger and fencing epoch, opened on first use so servers
     /// that never see a `request_id` or epoch never touch the data dir.
@@ -419,6 +432,7 @@ impl ProcessManager {
         let manager = Arc::new(Self {
             ctx,
             entries: Mutex::new(Vec::new()),
+            starting: Mutex::new(()),
             next_id: AtomicU64::new(1),
             ledger: Mutex::new(None),
         });
@@ -475,6 +489,7 @@ impl ProcessManager {
     /// Applies a request's fencing epoch: 0 passes, lower than current is
     /// refused, higher advances the epoch and kills every running process
     /// started with a lower non-zero epoch. Returns how many were killed.
+    /// Blocking: it waits for a start that is under way.
     pub fn fence(&self, epoch: u64) -> Result<u32, Status> {
         if epoch == 0 {
             return Ok(0);
@@ -493,6 +508,8 @@ impl ProcessManager {
         if !advanced {
             return Ok(0);
         }
+        // A start that saw the old epoch lists its process first.
+        let _starting = self.starting.lock().expect("start lock");
         let stale: Vec<Arc<ProcessEntry>> = self
             .entries
             .lock()
@@ -689,8 +706,26 @@ impl ProcessManager {
         })
     }
 
+    /// [`Self::start`] on a blocking thread, then `with` what it did. A caller
+    /// that goes away does not stop the start: `with` runs all the same, and
+    /// its result is dropped.
+    pub async fn start_off_worker<T: Send + 'static>(
+        self: &Arc<Self>,
+        request: StartProcessRequest,
+        with: impl FnOnce(Started) -> T + Send + 'static,
+    ) -> Result<T, Status> {
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || manager.start(&request).map(with))
+            .await
+            .map_err(|e| crate::error::internal(format!("process start: {e}")))?
+    }
+
     /// Starts a process. Returns the entry, or a `ProcessEnd` describing why
     /// it could not start.
+    ///
+    /// Blocking: the working directory or the executable may be on the Cua
+    /// Volume, which this runtime serves, so on a worker it could wait for
+    /// itself ([`Self::start_off_worker`]).
     pub fn start(self: &Arc<Self>, request: &StartProcessRequest) -> Result<Started, Status> {
         if request.request_id.len() > ledger::MAX_REQUEST_ID {
             return Err(crate::error::invalid(format!(
@@ -707,9 +742,10 @@ impl ProcessManager {
         self.fence(request.epoch)?;
         let request_id = request.request_id.as_str();
 
+        let starting = self.starting.lock().expect("start lock");
         let mut entries = self.entries.lock().expect("registry lock");
         if request.epoch != 0 {
-            // Again under the registry lock: the epoch may have advanced since
+            // Again under the start lock: the epoch may have advanced since
             // `fence`, and whoever advanced it has then listed the processes
             // to kill without this one.
             let current = self.with_ledger(|ledger| ledger.epoch())?;
@@ -721,7 +757,7 @@ impl ProcessManager {
             if let Some(existing) = entries.iter().rev().find(|e| e.request_id == request_id) {
                 return Ok(Started::Attached(existing.clone()));
             }
-            // Under the registry lock, so a concurrent start of the same key
+            // Under the start lock, so a concurrent start of the same key
             // cannot slip between the lookup and the `started` record.
             let known = self.with_ledger(|ledger| ledger.get(request_id).cloned())?;
             if let Some(record) = known {
@@ -747,6 +783,7 @@ impl ProcessManager {
             // An exited process's tag may be reused: evict the old entry.
             entries.retain(|e| e.tag != request.tag);
         }
+        drop(entries);
         let started_at = SystemTime::now();
         if !request_id.is_empty() {
             let record = ledger::Record {
@@ -769,6 +806,8 @@ impl ProcessManager {
             }
             Ok(Started::Failed(end))
         };
+        #[cfg(test)]
+        crate::filesystem::offworker::testing::arming(&spec.cwd);
         // Only what is certain is refused here. This process may not be able to
         // look at a directory that the process's own user can enter.
         let bad_cwd = match std::fs::metadata(&spec.cwd) {
@@ -848,15 +887,17 @@ impl ProcessManager {
             }),
             input: tokio::sync::Mutex::new(InputState::new(writer)),
             end: Mutex::new(None),
-            #[cfg(unix)]
             reaped: Mutex::new(false),
             attached: AtomicU32::new(0),
             timed_out: AtomicBool::new(false),
             #[cfg(not(unix))]
             kill: Mutex::new(Some(kill_tx)),
         });
-        entries.push(entry.clone());
-        drop(entries);
+        self.entries
+            .lock()
+            .expect("registry lock")
+            .push(entry.clone());
+        drop(starting);
 
         // Readers.
         let mut readers = Vec::new();
@@ -888,8 +929,7 @@ impl ProcessManager {
             tokio::spawn(async move {
                 tokio::time::sleep(limit).await;
                 if let Some(entry) = weak.upgrade() {
-                    if entry.running() {
-                        entry.timed_out.store(true, Ordering::SeqCst);
+                    if entry.time_out() {
                         terminate(entry, KILL_GRACE).await;
                     }
                 }
@@ -900,22 +940,21 @@ impl ProcessManager {
         let manager = self.clone();
         let waited = entry.clone();
         tokio::spawn(async move {
+            let mut child = child;
             #[cfg(unix)]
-            let status = {
-                let mut child = child;
-                waited.reap(child.wait()).await
-            };
+            let status = waited.reap(child.wait()).await;
             #[cfg(not(unix))]
-            let status = {
-                let mut child = child;
-                tokio::select! {
-                    status = child.wait() => status,
-                    _ = kill_rx => {
-                        let _ = child.start_kill();
-                        child.wait().await
+            let status = waited
+                .reap(async {
+                    tokio::select! {
+                        status = child.wait() => status,
+                        _ = kill_rx => {
+                            let _ = child.start_kill();
+                            child.wait().await
+                        }
                     }
-                }
-            };
+                })
+                .await;
             // ConPTY keeps the output pipe open after the child exits;
             // closing the pseudo console lets the reader reach EOF.
             #[cfg(windows)]
@@ -1066,10 +1105,11 @@ impl ProcessManager {
                         exit_code: Some(0),
                         ..Default::default()
                     },
-                    Instant::now() - ago,
+                    Instant::now()
+                        .checked_sub(ago)
+                        .expect("the clock is old enough"),
                 )
             })),
-            #[cfg(unix)]
             reaped: Mutex::new(exited_ago.is_some()),
             attached: AtomicU32::new(0),
             timed_out: AtomicBool::new(false),
@@ -1087,7 +1127,7 @@ fn inherited_env(
     vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> BTreeMap<String, String> {
     vars.filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-        .filter(|(key, _)| !spawn::SCRUBBED_ENV.contains(&key.as_str()))
+        .filter(|(key, _)| !crate::secrets::ENV_VARS.contains(&key.as_str()))
         .collect()
 }
 
@@ -1478,45 +1518,56 @@ impl ProcessService for ProcessServiceImpl {
         let keepalive = keepalive_interval(request.get_ref().keepalive_interval.as_ref(), &request);
         let body = request.into_inner();
         let wrap = |event| StartProcessResponse { event: Some(event) };
-        match self.manager.start(&body)? {
-            Started::New(entry) => Ok(Response::new(Box::pin(subscribe(
-                entry,
-                0,
-                keepalive,
-                body.kill_on_disconnect,
-                false,
-                wrap,
-            )))),
-            // A retry of a known request: replay everything retained from
-            // the start, never run it again. A retry never kills the
-            // original on disconnect.
-            Started::Attached(entry) => Ok(Response::new(Box::pin(subscribe(
-                entry, 0, keepalive, false, true, wrap,
-            )))),
-            Started::Replay(record) => {
-                let events: Vec<_> = replay_events(record)
-                    .into_iter()
-                    .map(|e| Ok(wrap(e)))
-                    .collect();
-                Ok(Response::new(Box::pin(tokio_stream::iter(events))))
-            }
-            Started::Failed(end) => {
-                let events = vec![
-                    Ok(wrap(ProcessEvent {
-                        event: Some(Event::Start(ProcessStart {
-                            tag: body.tag.clone(),
-                            started_at: end.ended_at,
-                            request_id: body.request_id.clone(),
-                            ..Default::default()
+        let (kill_on_disconnect, tag, request_id) = (
+            body.kill_on_disconnect,
+            body.tag.clone(),
+            body.request_id.clone(),
+        );
+        // Subscribed where it starts: a caller that is gone by then has
+        // disconnected, which may have to end the process.
+        let events = move |started| -> Self::StartProcessStream {
+            match started {
+                Started::New(entry) => Box::pin(subscribe(
+                    entry,
+                    0,
+                    keepalive,
+                    kill_on_disconnect,
+                    false,
+                    wrap,
+                )),
+                // A retry of a known request: replay everything retained from
+                // the start, never run it again. A retry never kills the
+                // original on disconnect.
+                Started::Attached(entry) => {
+                    Box::pin(subscribe(entry, 0, keepalive, false, true, wrap))
+                }
+                Started::Replay(record) => {
+                    let events: Vec<_> = replay_events(record)
+                        .into_iter()
+                        .map(|e| Ok(wrap(e)))
+                        .collect();
+                    Box::pin(tokio_stream::iter(events))
+                }
+                Started::Failed(end) => {
+                    let events = vec![
+                        Ok(wrap(ProcessEvent {
+                            event: Some(Event::Start(ProcessStart {
+                                tag,
+                                started_at: end.ended_at,
+                                request_id,
+                                ..Default::default()
+                            })),
                         })),
-                    })),
-                    Ok(wrap(ProcessEvent {
-                        event: Some(Event::End(end)),
-                    })),
-                ];
-                Ok(Response::new(Box::pin(tokio_stream::iter(events))))
+                        Ok(wrap(ProcessEvent {
+                            event: Some(Event::End(end)),
+                        })),
+                    ];
+                    Box::pin(tokio_stream::iter(events))
+                }
             }
-        }
+        };
+        let stream = self.manager.start_off_worker(body, events).await?;
+        Ok(Response::new(stream))
     }
 
     async fn connect_process(
@@ -1684,7 +1735,10 @@ impl ProcessService for ProcessServiceImpl {
         request: Request<AdvanceEpochRequest>,
     ) -> Result<Response<AdvanceEpochResponse>, Status> {
         let body = request.into_inner();
-        let killed = self.manager.fence(body.epoch)?;
+        let manager = self.manager.clone();
+        let killed = tokio::task::spawn_blocking(move || manager.fence(body.epoch))
+            .await
+            .map_err(|e| crate::error::internal(format!("epoch change: {e}")))??;
         Ok(Response::new(AdvanceEpochResponse {
             epoch: self.manager.epoch()?,
             killed,
@@ -2319,6 +2373,33 @@ mod tests {
         assert_eq!(entry.ended().await.exit_code, Some(0));
     }
 
+    /// A command that ended in time did not time out, and what it left
+    /// running is not stopped, when its limit passes while its output drains.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_limit_that_passes_after_the_exit_is_not_a_timeout() {
+        // What is left running ends once it cannot write here.
+        let dir = tempfile::tempdir().unwrap();
+        let beat = dir.path().join("beat");
+        let manager = manager();
+        let mut request = shell(&format!(
+            "(i=0; while [ $i -lt 100 ]; do printf x >> \"{}\" || exit; \
+             sleep 0.1; i=$((i+1)); done) & exit 0",
+            beat.display()
+        ));
+        request.config.as_mut().unwrap().timeout =
+            Some(crate::util::proto_duration(Duration::from_secs(1)));
+        let Started::New(entry) = manager.start(&request).unwrap() else {
+            panic!("not started");
+        };
+        let end = entry.ended().await;
+        let before = testing::beats(&beat);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let after = testing::beats(&beat);
+        assert_eq!((end.exit_code, end.timed_out), (Some(0), false));
+        assert!(after > before, "what it left running was stopped");
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_start_overtaken_by_a_newer_epoch_is_refused() {
@@ -2343,6 +2424,76 @@ mod tests {
         let refused = starting.await.unwrap().unwrap_err();
         let info = crate::error::error_info(&refused).unwrap();
         assert_eq!(info.reason, ErrorReason::StaleEpoch as i32);
+    }
+
+    /// A working directory on the Cua Volume answers only once this runtime
+    /// has served it, so a start must not hold the runtime's worker.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_does_not_hold_the_only_worker() {
+        use crate::filesystem::offworker::testing::runs_while_arming;
+        let dir = tempfile::tempdir().unwrap();
+        let service = ProcessServiceImpl::new(manager_in(dir.path()));
+        let ran = runs_while_arming(dir.path());
+        let request = Request::new(sh(dir.path(), "true", "", 0));
+        assert!(service.start_process(request).await.is_ok());
+        ran.await.unwrap();
+    }
+
+    /// Nor may it hold the registry, which every other process call takes on
+    /// a worker.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn other_calls_are_answered_while_a_process_starts() {
+        use crate::filesystem::offworker::testing::works_while_arming;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(dir.path());
+        let answered = {
+            let manager = manager.clone();
+            works_while_arming(dir.path(), move || {
+                assert!(manager.list(true, "").is_empty(), "not started yet");
+            })
+        };
+        let starting = {
+            let request = sh(dir.path(), "true", "", 0);
+            tokio::task::spawn_blocking(move || manager.start(&request).map(new_entry))
+        };
+        starting.await.unwrap().unwrap();
+        answered.await.unwrap();
+    }
+
+    /// The supervisor of a service starts its process on the same runtime.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_service_start_does_not_hold_the_only_worker() {
+        use crate::filesystem::offworker::testing::runs_while_arming;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir(&cwd).unwrap();
+        let services =
+            services::ServiceManager::start(manager_in(dir.path()), &dir.path().join("data"));
+        let ran = runs_while_arming(&cwd);
+        let spec = cua_proto::env::v1::ServiceSpec {
+            name: "web".into(),
+            config: sh(&cwd, "sleep 30", "", 0).config,
+            ..Default::default()
+        };
+        services.put(spec).await.unwrap();
+        ran.await.unwrap();
+        services.delete("web").await.unwrap();
+    }
+
+    #[test]
+    fn no_secret_is_inherited_in_any_spelling() {
+        let mut vars = vec![("KEPT".into(), "value".into())];
+        for prefix in ["CUA_ENV", "CUA_SPACESD", "CUA_GUESTD"] {
+            for secret in ["TOKEN", "LOGIN_KEYCHAIN_PW"] {
+                vars.push((format!("{prefix}_{secret}").into(), "secret".into()));
+            }
+        }
+        vars.push(("CUA_RELAY_TOKEN".into(), "secret".into()));
+        let env = inherited_env(vars.into_iter());
+        assert_eq!(env, BTreeMap::from([("KEPT".into(), "value".into())]));
     }
 
     #[cfg(unix)]

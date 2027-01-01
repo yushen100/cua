@@ -4,13 +4,26 @@
 //! The one place that turns window screenshot pixels into screen points. A missing window is a
 //! refusal, never a guess (#2237).
 
+use super::gate;
 use crate::{
-    capture,
+    ax::exact_target::GATE_PHASE_WINDOWSERVER,
+    capture::{self, KnownSize, SizeUnknown},
     event_cache::Bounded,
     windows::{self, describe_window_coalesced_within, WindowBounds, WindowDescription},
 };
-use cua_driver_core::os::{backing_scale, PixelPoint, Refusal, RefusalCode};
-use std::time::Instant;
+use cua_driver_core::{
+    command::DeliveryMode,
+    desktop_state::spawn_blocking,
+    image_utils::RgbaFrame,
+    os::{backing_scale, PixelPoint, Refusal, RefusalCode},
+};
+use std::{
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
 
 /// A window's screen origin plus the physical-pixels-per-logical-point scale
 /// of its `screencapture` output.
@@ -60,46 +73,89 @@ pub(crate) fn outside(wid: u32, (lx, ly): (f64, f64), bounds: &WindowBounds) -> 
 /// Where `window_id` is and how large its capture pixels are. Only a window whose size is not known
 /// yet, a sheet or a panel is measured with a capture (#2237, #9254). Blocks.
 pub fn resolve_window_px_frame(window_id: u32) -> Result<WindowPxFrame, Refusal> {
-    match resolve_within(None, window_id, None) {
-        Bounded::Ready(res) => res.map(|(frame, _)| frame),
-        Bounded::TimedOut => unreachable!("unbounded frame resolve cannot time out"),
+    resolve(None, window_id).map(|(frame, _)| frame)
+}
+
+/// Without a caller deadline, a lookup that stops anyway is a refusal.
+fn resolve(
+    pid: Option<i32>,
+    window_id: u32,
+) -> Result<(WindowPxFrame, WindowDescription), Refusal> {
+    let phase = AtomicU8::new(GATE_PHASE_WINDOWSERVER);
+    match resolve_within_phase(pid, window_id, None, Some(&phase)) {
+        Bounded::Ready(resolved) => resolved,
+        Bounded::TimedOut => Err(gate::px_frame_timeout_refusal(
+            pid,
+            window_id,
+            gate::Stalled::at_phase(phase.load(Ordering::Acquire)),
+        )),
     }
 }
 
+#[cfg(test)]
 fn resolve_within(
     pid: Option<i32>,
     window_id: u32,
     deadline: Option<Instant>,
 ) -> Bounded<Result<(WindowPxFrame, WindowDescription), Refusal>> {
+    resolve_within_phase(pid, window_id, deadline, None)
+}
+
+fn resolve_within_phase(
+    pid: Option<i32>,
+    window_id: u32,
+    deadline: Option<Instant>,
+    phase: Option<&AtomicU8>,
+) -> Bounded<Result<(WindowPxFrame, WindowDescription), Refusal>> {
+    resolve_with(
+        pid,
+        window_id,
+        || describe_window_coalesced_within(window_id, deadline),
+        |window| capture::known_window_size_within_phase(window, deadline, phase),
+        |window| capture::native_image_within(window, deadline),
+    )
+}
+
+pub(super) fn resolve_with(
+    pid: Option<i32>,
+    window_id: u32,
+    describe: impl FnOnce() -> Bounded<Option<WindowDescription>>,
+    known_size: impl FnOnce(&WindowDescription) -> Bounded<Result<KnownSize, SizeUnknown>>,
+    capture: impl FnOnce(&WindowDescription) -> Bounded<Result<RgbaFrame, Refusal>>,
+) -> Bounded<Result<(WindowPxFrame, WindowDescription), Refusal>> {
     let started = Instant::now();
-    let Bounded::Ready(described) = describe_window_coalesced_within(window_id, deadline) else {
+    let Bounded::Ready(described) = describe() else {
         return Bounded::TimedOut;
     };
     let Some(window) = described.filter(|window| framed(window, pid)) else {
         return Bounded::Ready(Err(windows::gone(window_id)));
     };
     let bounds = window.bounds.clone();
-    let (native_size, scale, px_frame_source, why) =
-        match capture::known_window_size_within(&window, deadline) {
-            Bounded::TimedOut => return Bounded::TimedOut,
-            Bounded::Ready(Ok(known)) => (known.pixels, known.scale, known.source, None),
-            Bounded::Ready(Err(why)) => {
-                let image = match capture::native_image_within(&window, deadline) {
-                    Bounded::TimedOut => return Bounded::TimedOut,
-                    Bounded::Ready(Ok(image)) => image,
-                    Bounded::Ready(Err(err)) => return Bounded::Ready(Err(err)),
-                };
-                let size = match image.dimensions() {
-                    Ok(size) => size,
-                    Err(err) => return Bounded::Ready(Err(err.into())),
-                };
-                let scale = match backing_scale((bounds.width, bounds.height), size) {
-                    Ok(scale) => scale,
-                    Err(err) => return Bounded::Ready(Err(err)),
-                };
-                (size, scale, "captured", Some(why))
-            }
-        };
+    let (native_size, scale, px_frame_source, why) = match known_size(&window) {
+        Bounded::TimedOut => return Bounded::TimedOut,
+        Bounded::Ready(Ok(known)) => (known.pixels, known.scale, known.source, None),
+        Bounded::Ready(Err(SizeUnknown::PanelServiceTimedOut)) => {
+            let refusal =
+                gate::px_frame_timeout_refusal(window.pid, window_id, gate::Stalled::PanelService);
+            return Bounded::Ready(Err(refusal));
+        }
+        Bounded::Ready(Err(SizeUnknown::NeedsCapture(why))) => {
+            let image = match capture(&window) {
+                Bounded::TimedOut => return Bounded::TimedOut,
+                Bounded::Ready(Ok(image)) => image,
+                Bounded::Ready(Err(err)) => return Bounded::Ready(Err(err)),
+            };
+            let size = match image.dimensions() {
+                Ok(size) => size,
+                Err(err) => return Bounded::Ready(Err(err.into())),
+            };
+            let scale = match backing_scale((bounds.width, bounds.height), size) {
+                Ok(scale) => scale,
+                Err(err) => return Bounded::Ready(Err(err)),
+            };
+            (size, scale, "captured", Some(why))
+        }
+    };
     let elapsed_us = started.elapsed().as_micros() as u64;
     tracing::debug!(window_id, px_frame_source, why, elapsed_us, "pixel frame");
     let frame = WindowPxFrame {
@@ -116,27 +172,40 @@ pub(crate) fn cached_dimensions_eligible(info: &WindowDescription, foreground: b
     foreground || (info.layer == 0 && info.is_on_screen && info.alpha > 0.0)
 }
 
+/// Result of resolving a window's pixel frame strictly without capturing it.
+pub(super) enum FrameWithoutCapture {
+    Ready(WindowPxFrame, &'static str),
+    NeedsCapture,
+    TimedOut(gate::Stalled),
+}
+
 /// Resolve `window`'s pixel frame strictly without capturing it, bounded by
-/// `deadline`. Returns `Bounded::Ready(None)` when a capture is required so
-/// the caller falls back to the full path, or `Bounded::TimedOut` if a
-/// single-flight display or parent lookup reaches `deadline`.
-pub(crate) fn try_resolve_frame_without_capture_within(
+/// `deadline`. Returns [`FrameWithoutCapture::NeedsCapture`] when a capture is
+/// required so the caller falls back to the full path, or
+/// [`FrameWithoutCapture::TimedOut`] attributed to the stage that timed out.
+pub(super) fn try_resolve_frame_without_capture_within(
     window: &WindowDescription,
-    deadline: Option<Instant>,
-) -> Bounded<Option<(WindowPxFrame, &'static str)>> {
-    let known = match capture::known_window_size_within(window, deadline) {
-        Bounded::TimedOut => return Bounded::TimedOut,
+    deadline: Instant,
+    phase: Option<&AtomicU8>,
+) -> FrameWithoutCapture {
+    let known = match capture::known_window_size_within_phase(window, Some(deadline), phase) {
+        Bounded::TimedOut => return FrameWithoutCapture::TimedOut(gate::Stalled::WindowServer),
+        Bounded::Ready(Err(SizeUnknown::PanelServiceTimedOut)) => {
+            return FrameWithoutCapture::TimedOut(gate::Stalled::PanelService);
+        }
         Bounded::Ready(Ok(known)) => known,
-        Bounded::Ready(Err(_)) => return Bounded::Ready(None),
+        Bounded::Ready(Err(SizeUnknown::NeedsCapture(_))) => {
+            return FrameWithoutCapture::NeedsCapture;
+        }
     };
-    Bounded::Ready(Some((
+    FrameWithoutCapture::Ready(
         WindowPxFrame {
             bounds: window.bounds.clone(),
             scale: known.scale,
             native_size: known.pixels,
         },
         known.source,
-    )))
+    )
 }
 
 /// Whether `window` is `pid`'s and has a rectangle: rows without bounds read as 0×0.
@@ -154,44 +223,54 @@ pub(crate) fn framed(window: &WindowDescription, pid: Option<i32>) -> bool {
 }
 
 /// `window_id`'s frame, and the facts it was read from, so that the caller's
-/// gate need not read them again.
+/// gate need not read them again. A background action waits at most
+/// [`gate::HARD_DEADLINE`] for it.
+pub(crate) async fn resolve_for(
+    delivery: DeliveryMode,
+    pid: i32,
+    window_id: u32,
+) -> Result<(WindowPxFrame, WindowDescription), Refusal> {
+    if delivery.is_foreground() {
+        return resolve_or_refuse(pid, window_id).await;
+    }
+    resolve_or_refuse_within(pid, window_id, Instant::now() + gate::HARD_DEADLINE).await
+}
+
+/// [`resolve_for`] a foreground action.
 pub(crate) async fn resolve_or_refuse(
     pid: i32,
     window_id: u32,
 ) -> Result<(WindowPxFrame, WindowDescription), Refusal> {
-    match resolve_or_refuse_within(pid, window_id, None).await {
-        Bounded::Ready(res) => res,
-        Bounded::TimedOut => unreachable!("unbounded frame resolve cannot time out"),
-    }
+    spawn_blocking(move || resolve(Some(pid), window_id))
+        .await
+        .map_err(Refusal::task)?
 }
 
-/// Like [`resolve_or_refuse`], returning [`Bounded::TimedOut`] without queuing
-/// duplicate `describe_window` IPCs when `deadline` is reached while waiting on
-/// a single-flight lookup or capture.
+/// Like [`resolve_or_refuse`], refusing once `deadline` is reached, without
+/// queuing duplicate `describe_window` IPCs while waiting on a single-flight
+/// lookup or capture.
 pub(crate) async fn resolve_or_refuse_within(
     pid: i32,
     window_id: u32,
-    deadline: Option<Instant>,
-) -> Bounded<Result<(WindowPxFrame, WindowDescription), Refusal>> {
-    let remaining = match deadline {
-        Some(d) => match d.checked_duration_since(Instant::now()) {
-            Some(rem) if !rem.is_zero() => Some(rem),
-            _ => return Bounded::TimedOut,
-        },
-        None => None,
-    };
-    let lookup = move || resolve_within(Some(pid), window_id, deadline);
-    let task = cua_driver_core::desktop_state::spawn_blocking(lookup);
-    let resolved = match remaining {
-        Some(rem) => match tokio::time::timeout(rem, task).await {
-            Ok(res) => res,
-            Err(_) => return Bounded::TimedOut,
-        },
-        None => task.await,
-    };
-    match resolved {
-        Ok(bounded) => bounded,
-        Err(err) => Bounded::Ready(Err(Refusal::task(err))),
+    deadline: Instant,
+) -> Result<(WindowPxFrame, WindowDescription), Refusal> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(gate::windowserver_timeout_refusal(pid, window_id));
+    }
+    let phase = Arc::new(AtomicU8::new(GATE_PHASE_WINDOWSERVER));
+    let worker_phase = Arc::clone(&phase);
+    let lookup = spawn_blocking(move || {
+        resolve_within_phase(Some(pid), window_id, Some(deadline), Some(&worker_phase))
+    });
+    match tokio::time::timeout(remaining, lookup).await {
+        Ok(Ok(Bounded::Ready(resolved))) => resolved,
+        Ok(Ok(Bounded::TimedOut)) | Err(_) => Err(gate::px_frame_timeout_refusal(
+            pid,
+            window_id,
+            gate::Stalled::at_phase(phase.load(Ordering::Acquire)),
+        )),
+        Ok(Err(err)) => Err(Refusal::task(err)),
     }
 }
 
@@ -242,14 +321,69 @@ mod tests {
         assert!(!framed(&window(f64::NAN), Some(42)));
     }
 
-    #[tokio::test]
-    async fn resolve_or_refuse_within_returns_timed_out_when_deadline_expired() {
-        use std::time::Duration;
+    fn window() -> WindowDescription {
+        WindowDescription {
+            window_id: 55,
+            pid: 42,
+            app_name: "App".into(),
+            title: String::new(),
+            bounds: frame(1.0).bounds,
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        }
+    }
 
-        let expired = Instant::now() - Duration::from_millis(1);
+    fn assert_windowserver_busy(refusal: &Refusal) {
+        assert_eq!(refusal.code(), "facility_unavailable");
+        assert!(format!("{refusal:?}").contains(gate::WINDOWSERVER_BUSY));
+    }
+
+    #[test]
+    fn a_size_lookup_that_gives_up_refuses_without_a_capture() {
+        let resolved = resolve_with(
+            None,
+            55,
+            || Bounded::Ready(Some(window())),
+            |_| Bounded::Ready(Err(SizeUnknown::PanelServiceTimedOut)),
+            |_| panic!("must not capture after the panel service did not answer"),
+        );
+        let Bounded::Ready(Err(refusal)) = resolved else {
+            panic!("expected a refusal, got {resolved:?}");
+        };
+        assert_windowserver_busy(&refusal);
+        assert_eq!(gate::refusal_stop(&refusal), "hard_timeout_panel");
+        assert!(!refusal
+            .fault()
+            .unwrap()
+            .detail
+            .contains("WindowServer did not describe the window in time"));
+    }
+
+    #[test]
+    fn a_caller_deadline_that_expires_is_still_a_timeout() {
+        let expired = Some(Instant::now());
         assert!(matches!(
-            resolve_or_refuse_within(42, 55, Some(expired)).await,
+            resolve_within(Some(42), 55, expired),
             Bounded::TimedOut
         ));
+        assert!(matches!(
+            resolve_with(
+                None,
+                55,
+                || Bounded::Ready(Some(window())),
+                |_| Bounded::TimedOut,
+                |_| panic!("must not capture past the deadline"),
+            ),
+            Bounded::TimedOut
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_expired_deadline_refuses_the_action() {
+        let refusal = resolve_or_refuse_within(42, 55, Instant::now())
+            .await
+            .expect_err("must refuse");
+        assert_windowserver_busy(&refusal);
     }
 }

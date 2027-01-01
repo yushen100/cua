@@ -355,42 +355,36 @@ async fn directories_and_watches_leave_the_worker_free() {
     fs.stat(request).await.unwrap();
 }
 
-/// Arming a watch walks the tree; other requests go on meanwhile.
+/// Arming a watch walks the tree, which can take long; other requests go on
+/// meanwhile, on the only worker there is.
 #[tokio::test]
-async fn arming_a_watch_on_a_large_tree_holds_up_nobody() {
+async fn arming_a_watch_holds_up_nobody() {
     let dir = tempfile::tempdir().unwrap();
-    for d in 0..100 {
-        let sub = dir.path().join(d.to_string());
-        std::fs::create_dir(&sub).unwrap();
-        for f in 0..200 {
-            std::fs::write(sub.join(f.to_string()), b"").unwrap();
-        }
-    }
+    let path = dir.path().display().to_string();
     let fs = service(ServerConfig {
         force_poll_watcher: true,
         ..Default::default()
     });
-    let others = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let ran = others.clone();
-    let other = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    });
-    tokio::task::yield_now().await;
-    let before = others.load(std::sync::atomic::Ordering::SeqCst);
-    let started = Instant::now();
+    let limit = Duration::from_secs(30);
+
+    let other = offworker::testing::runs_while_arming(dir.path());
     fs.create_watcher(Request::new(CreateWatcherRequest {
-        path: dir.path().display().to_string(),
+        path: path.clone(),
         recursive: true,
         ..Default::default()
     }))
     .await
     .unwrap();
-    let ran = others.load(std::sync::atomic::Ordering::SeqCst) - before;
-    other.abort();
-    assert!(ran >= 5, "{ran} turns in {:?}", started.elapsed());
+    tokio::time::timeout(limit, other).await.unwrap().unwrap();
+
+    let other = offworker::testing::runs_while_arming(dir.path());
+    let watched = fs.watch_dir(Request::new(WatchDirRequest {
+        path,
+        recursive: true,
+        ..Default::default()
+    }));
+    watched.await.unwrap();
+    tokio::time::timeout(limit, other).await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -403,4 +397,212 @@ async fn a_file_with_the_longest_name_is_written() {
     writer.finish(0, "").await.unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), b"content");
     assert_eq!(parts(dir.path()), 0);
+}
+
+/// Every entry of a listing fetched `take` at a time, each page from the
+/// token of the one before, with the number of entries on each page.
+#[cfg(unix)]
+fn pages(root: &Path, depth: u32, hidden: bool, take: usize) -> (Vec<EntryInfo>, Vec<usize>) {
+    let (mut all, mut sizes) = (Vec::new(), Vec::new());
+    let mut after = ListPosition::default();
+    loop {
+        let (entries, end) =
+            list_dir_blocking(root, depth, hidden, &after, take, xattr::DEFAULT_NAMESPACE).unwrap();
+        sizes.push(entries.len());
+        all.extend(entries);
+        match end {
+            Some(end) => after = ListPosition::parse(&end.token()).unwrap(),
+            None => return (all, sizes),
+        }
+    }
+}
+
+/// The listing as it is documented, built without pages: depth first, a
+/// directory before what it holds, each level in byte order.
+#[cfg(unix)]
+fn whole_listing(dir: &Path, depth: u32, hidden: bool, out: &mut Vec<EntryInfo>) {
+    let Ok(children) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<_> = children.map(|c| c.unwrap().path()).collect();
+    children.sort();
+    for path in children {
+        let dot = path.file_name().unwrap().to_string_lossy().starts_with('.');
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if dot && !hidden {
+            continue;
+        }
+        out.push(entry_info_with_metadata(
+            &path,
+            &meta,
+            xattr::DEFAULT_NAMESPACE,
+            false,
+        ));
+        if meta.is_dir() && depth > 1 {
+            whole_listing(&path, depth - 1, hidden, out);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pages_of_any_size_add_up_to_the_whole_listing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // As text, `a-` and `a.x` sort before `a/b`; as names, after `a`.
+    for made in [
+        "a/b/c/d",
+        "a/empty",
+        "a-",
+        ".git/refs",
+        "closed",
+        "names",
+        "z/.h",
+    ] {
+        std::fs::create_dir_all(root.join(made)).unwrap();
+    }
+    for file in [
+        "a.x",
+        "a/b.txt",
+        "a/b/c/d/deep",
+        "a/b/z",
+        "a-/1",
+        ".git/HEAD",
+        ".env",
+        "closed/in",
+        "names/in",
+        "z/.h/x",
+        "Upper",
+        "caf\u{e9}",
+        "with space",
+        "zz",
+    ] {
+        std::fs::write(root.join(file), file).unwrap();
+    }
+    // Linux only: APFS takes no name that is not UTF-8.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let raw = root.join(std::ffi::OsStr::from_bytes(b"raw\xff\xfe"));
+        std::fs::create_dir(&raw).unwrap();
+        std::fs::write(raw.join("inside"), "x").unwrap();
+    }
+    std::os::unix::fs::symlink("a", root.join("link")).unwrap();
+    std::os::unix::fs::symlink("nowhere", root.join("z/broken")).unwrap();
+    // One cannot be read; the other names its files but not what they are.
+    for (name, mode) in [("closed", 0o000), ("names", 0o400)] {
+        std::fs::set_permissions(root.join(name), PermissionsExt::from_mode(mode)).unwrap();
+    }
+    for depth in [1, 2, 3, 64] {
+        for hidden in [false, true] {
+            let mut expected = Vec::new();
+            whole_listing(root, depth, hidden, &mut expected);
+            for take in 1..=expected.len() + 1 {
+                let (entries, sizes) = pages(root, depth, hidden, take);
+                assert_eq!(entries, expected, "depth {depth}, {take} at a time");
+                let full: Vec<_> = expected.chunks(take).map(<[_]>::len).collect();
+                assert_eq!(sizes, full, "depth {depth}, {take} at a time");
+            }
+        }
+    }
+    for name in ["closed", "names"] {
+        std::fs::set_permissions(root.join(name), PermissionsExt::from_mode(0o700)).unwrap();
+    }
+}
+
+/// What is added or removed before the place a page ended neither repeats
+/// nor hides the entries after it.
+#[cfg(unix)]
+#[test]
+fn a_page_goes_on_where_the_last_one_ended_in_a_changed_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for name in ["b/1", "b/2", "b/3", "c/1", "d"] {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, name).unwrap();
+    }
+    let list = |after: &ListPosition, take| {
+        let (entries, end) =
+            list_dir_blocking(root, 9, true, after, take, xattr::DEFAULT_NAMESPACE).unwrap();
+        let names = entries.iter().map(|entry| {
+            let path = Path::new(&entry.path).strip_prefix(root).unwrap();
+            path.display().to_string()
+        });
+        (names.collect::<Vec<_>>(), end)
+    };
+    let (first, end) = list(&ListPosition::default(), 3);
+    assert_eq!(first, ["b", "b/1", "b/2"]);
+    let end = end.unwrap();
+    std::fs::write(root.join("a"), "new").unwrap();
+    std::fs::remove_file(root.join("b/2")).unwrap();
+    assert_eq!(list(&end, 9).0, ["b/3", "c", "c/1", "d"]);
+    std::fs::remove_dir_all(root.join("b")).unwrap();
+    assert_eq!(list(&end, 9).0, ["c", "c/1", "d"]);
+}
+
+#[test]
+fn a_list_position_survives_its_token_and_nothing_else_is_one() {
+    for names in [&[&b"a"[..]][..], &[b"a", b"b c", b"\xff\n"]] {
+        let position = ListPosition(names.iter().map(|name| name.to_vec()).collect());
+        assert_eq!(ListPosition::parse(&position.token()), Some(position));
+    }
+    for token in ["1000", "0", "a", "L2E=", "../..", "YQ"] {
+        assert_eq!(ListPosition::parse(token), None, "{token}");
+    }
+}
+
+#[cfg(unix)]
+async fn make_dir_with_parents(path: &Path, mode: u32) -> Result<MakeDirResponse, Status> {
+    service(ServerConfig::default())
+        .make_dir(Request::new(MakeDirRequest {
+            path: path.display().to_string(),
+            parents: true,
+            mode,
+            ..Default::default()
+        }))
+        .await
+        .map(Response::into_inner)
+}
+
+#[cfg(unix)]
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+/// A private directory does not lock others out of the parents made for it.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_mode_of_a_new_directory_is_not_given_to_its_new_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    // What a directory made with the default mode gets under this umask.
+    let usual = dir.path().join("usual");
+    make_dir_with_parents(&usual, 0).await.unwrap();
+
+    let secrets = dir.path().join("srv/app/secrets");
+    let made = make_dir_with_parents(&secrets, 0o700).await.unwrap();
+    assert!(made.created);
+    assert_eq!(made.entry.unwrap().mode, 0o700);
+    assert_eq!(mode_of(&secrets), 0o700);
+    for parent in ["srv", "srv/app"] {
+        let parent = dir.path().join(parent);
+        assert_eq!(mode_of(&parent), mode_of(&usual), "{}", parent.display());
+    }
+}
+
+/// A mode without write permission is for the directory itself: its parents
+/// must still take the next level.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_read_only_directory_can_be_made_with_its_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data/v1/frozen");
+    let made = make_dir_with_parents(&path, 0o500).await.unwrap();
+    assert!(made.created);
+    assert_eq!(mode_of(&path), 0o500);
+    assert!(!make_dir_with_parents(&path, 0o500).await.unwrap().created);
 }

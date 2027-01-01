@@ -125,6 +125,39 @@ impl SdkAdapter {
         Ok(frame)
     }
 
+    pub async fn default_apps(&self) -> anyhow::Result<crate::DefaultApps> {
+        self.check_active()?;
+        let apps = self.driver.default_apps().await?;
+        self.check_active()?;
+        Ok(apps)
+    }
+
+    pub async fn browser_window_tabs(
+        &self,
+        pid: u32,
+        window_id: u64,
+    ) -> anyhow::Result<crate::BrowserWindowTabs> {
+        self.check_active()?;
+        let result = self.driver.browser_window_tabs(pid, window_id).await?;
+        self.check_active()?;
+        Ok(result)
+    }
+
+    pub async fn select_browser_tab(
+        &self,
+        pid: u32,
+        window_id: u64,
+        tab_ref: String,
+    ) -> anyhow::Result<crate::BrowserTabSelection> {
+        self.check_active()?;
+        let result = self
+            .driver
+            .select_browser_tab(pid, window_id, tab_ref)
+            .await?;
+        self.check_active()?;
+        Ok(result)
+    }
+
     pub async fn active_context(&self) -> anyhow::Result<crate::ActiveContext> {
         self.check_active()?;
         let context = self.driver.active_context().await?;
@@ -254,15 +287,15 @@ impl SdkAdapter {
             }
         }
 
-        let result = match self
+        let result = self
             .driver
-            .call_tool_on_transport(name, arguments, owner)
+            .call_tool_json_on_transport(name, arguments, owner)
             .await
-        {
-            Ok(result) => serde_json::from_str::<Value>(&result.raw_json)
-                .map_err(|error| format!("{name} returned invalid SDK result JSON: {error}")),
-            Err(error) => Err(error.to_string()),
-        };
+            .map_err(|error| error.to_string())
+            .and_then(|reply| {
+                cua_driver_core::mcp_result::readable_by_client(reply)
+                    .map_err(|error| format!("{name} returned invalid SDK result JSON: {error}"))
+            });
         if let Some(session) = &mirror_session {
             let mut sessions = self.public_sessions.lock().unwrap();
             let succeeded = result.as_ref().is_ok_and(|value| value["isError"] != true);

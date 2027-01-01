@@ -16,6 +16,7 @@ use super::plan::{self, Shape};
 use super::recipe::{BuildOptions, BuildResult};
 use super::store::{self, BuildInfo};
 use crate::error::{Error, Result};
+use crate::lines::LineSplitter;
 use crate::network::NetworkSettings;
 use crate::spaces::{SpaceCreate, SpaceCreated, Spaces};
 
@@ -29,44 +30,10 @@ const DEFAULT_CPUS: u32 = 2;
 const DEFAULT_MEMORY_MB: u64 = 4096;
 const DEFAULT_STEP_TIMEOUT: Duration = Duration::from_secs(3600);
 
-/// The longest line of a step's output that is passed on whole.
-const MAX_LINE: usize = 64 * 1024;
-
-/// Splits one stream of a step's output into lines. One with no end (a
-/// progress bar, binary output) is passed on in pieces of [`MAX_LINE`], so
-/// it does not pile up here.
-#[derive(Default)]
-struct Lines {
-    partial: Vec<u8>,
-}
-
-impl Lines {
-    fn push(&mut self, data: &[u8], on_line: &mut dyn LineSink) {
-        for piece in data.split_inclusive(|b| *b == b'\n') {
-            self.partial.extend_from_slice(piece);
-            if piece.ends_with(b"\n") {
-                self.end(on_line);
-                continue;
-            }
-            while self.partial.len() > MAX_LINE {
-                // Not inside a character.
-                let cut = (MAX_LINE - 3..=MAX_LINE)
-                    .rev()
-                    .find(|i| self.partial[*i] & 0xc0 != 0x80)
-                    .unwrap_or(MAX_LINE);
-                on_line.line(&String::from_utf8_lossy(&self.partial[..cut]));
-                self.partial.drain(..cut);
-            }
-        }
-    }
-
-    /// Passes on what is left as a line.
-    fn end(&mut self, on_line: &mut dyn LineSink) {
-        if !self.partial.is_empty() {
-            let line = String::from_utf8_lossy(&self.partial);
-            on_line.line(line.trim_end_matches(['\n', '\r']));
-            self.partial.clear();
-        }
+/// Passes on lines of a step's output, without their newlines.
+fn pass_on(lines: impl IntoIterator<Item = String>, on_line: &mut dyn LineSink) {
+    for line in lines {
+        on_line.line(line.trim_end_matches(['\n', '\r']));
     }
 }
 
@@ -121,18 +88,18 @@ impl BuildHost for Spaces {
         let mut h = client.spawn(cmd).await?;
         // A separate stream (stdout/stderr) may interleave mid-line; lines
         // are split per stream.
-        let (mut stdout, mut stderr) = (Lines::default(), Lines::default());
+        let (mut stdout, mut stderr) = (LineSplitter::default(), LineSplitter::default());
         loop {
             match h.next_event().await? {
                 Some(ProcessEvent::Stdout { data, .. } | ProcessEvent::Pty { data, .. }) => {
-                    stdout.push(&data, on_line);
+                    pass_on(stdout.push(&data), on_line);
                 }
                 Some(ProcessEvent::Stderr { data, .. }) => {
-                    stderr.push(&data, on_line);
+                    pass_on(stderr.push(&data), on_line);
                 }
                 Some(ProcessEvent::Exit(st)) => {
-                    stdout.end(on_line);
-                    stderr.end(on_line);
+                    pass_on(stdout.end(), on_line);
+                    pass_on(stderr.end(), on_line);
                     return Ok(ExecOutcome {
                         code: st.code,
                         error: st
@@ -198,12 +165,7 @@ impl BuildHost for Spaces {
     }
 
     async fn drop_layer(&self, name: &str) {
-        let sbx = self.sandboxes();
-        if sbx.checkpoint_record(name).is_none() {
-            return;
-        }
-        let _ = sbx.pin_checkpoint(name, false).await;
-        if let Err(e) = sbx.delete_checkpoint(name).await {
+        if let Err(e) = self.delete_layer(name).await {
             tracing::warn!(layer = name, "could not delete a build layer: {e}");
         }
     }
@@ -216,6 +178,18 @@ impl BuildHost for Spaces {
 }
 
 impl Spaces {
+    /// Deletes layer checkpoint `name`, unpinning it first. `false`: there
+    /// is none.
+    async fn delete_layer(&self, name: &str) -> Result<bool> {
+        let sbx = self.sandboxes();
+        if sbx.checkpoint_record(name).is_none() {
+            return Ok(false);
+        }
+        sbx.pin_checkpoint(name, false).await?;
+        sbx.delete_checkpoint(name).await?;
+        Ok(true)
+    }
+
     /// Builds an image from a Dockerfile or steps, in a Space, as pinned
     /// layer checkpoints (see [`crate::build`]). Layers already built are
     /// reused; identical builds in flight on this machine share one run. A
@@ -534,8 +508,10 @@ impl Spaces {
     }
 
     /// Deletes the build `reference` names (a tag, a recipe key or its
-    /// first 12 characters): its tags, its record, and the layer checkpoints
-    /// no other build uses. Returns the checkpoints deleted.
+    /// first 12 characters): the layer checkpoints no other build uses, then
+    /// its tags and its record. Returns the checkpoints deleted. A layer that
+    /// can't be deleted fails the call and the record stays, since only it
+    /// knows the layers; deleting again continues.
     pub async fn delete_build(&self, reference: &str) -> Result<Vec<String>> {
         let home = self.home_dir().to_path_buf();
         let r = reference
@@ -556,10 +532,9 @@ impl Spaces {
         // build removes every tag of it.
         let rec = store::load_record(&home, &key)
             .ok_or_else(|| Error::NotFound(format!("build {reference}")))?;
-        store::remove_tags_of(&home, &key)?;
-        store::remove_record(&home, &key);
         let others: std::collections::HashSet<String> = store::load_records(&home)
             .into_iter()
+            .filter(|o| o.key != rec.key)
             .flat_map(|o| o.layers)
             .collect();
         let mut deleted = Vec::new();
@@ -567,11 +542,12 @@ impl Spaces {
             if others.contains(layer) {
                 continue;
             }
-            if self.sandboxes().checkpoint_record(layer).is_some() {
-                self.drop_layer(layer).await;
+            if self.delete_layer(layer).await? {
                 deleted.push(layer.clone());
             }
         }
+        store::remove_tags_of(&home, &key)?;
+        store::remove_record(&home, &key);
         Ok(deleted)
     }
 }
@@ -641,41 +617,6 @@ fn builder_create(spec: &BuilderSpec) -> SpaceCreate {
 }
 
 #[cfg(test)]
-mod output_tests {
-    use super::*;
-
-    #[test]
-    fn output_with_no_line_end_is_passed_on_in_bounded_pieces() {
-        let mut got: Vec<String> = vec![];
-        let mut on_line = |l: &str| got.push(l.to_string());
-        let mut lines = Lines::default();
-        // One byte first, so that pieces would end inside a character.
-        lines.push(b"x", &mut on_line);
-        let e = "\u{e9}".repeat(1000);
-        for _ in 0..200 {
-            lines.push(e.as_bytes(), &mut on_line);
-            assert!(lines.partial.len() <= MAX_LINE);
-        }
-        lines.push(b"\r\n\nlast", &mut on_line);
-        lines.end(&mut on_line);
-        assert!(got.iter().all(|l| l.len() <= MAX_LINE));
-        assert_eq!(got.concat(), format!("x{}last", e.repeat(200)));
-        assert_eq!(got[got.len() - 2..], ["", "last"]);
-    }
-
-    /// A character that arrives in two chunks is still that character.
-    #[test]
-    fn a_character_split_across_chunks_stays_whole() {
-        let mut got: Vec<String> = vec![];
-        let mut on_line = |l: &str| got.push(l.to_string());
-        let mut lines = Lines::default();
-        lines.push(b"caf\xc3", &mut on_line);
-        lines.push(b"\xa9\nnext\n", &mut on_line);
-        assert_eq!(got, ["caf\u{e9}", "next"]);
-    }
-}
-
-#[cfg(test)]
 mod builder_create_tests {
     use super::*;
 
@@ -720,6 +661,8 @@ mod create_from_build_tests {
         port: u16,
         running: Mutex<BTreeSet<String>>,
         forks: Mutex<Vec<String>>,
+        /// Deleting a checkpoint fails.
+        keeps_checkpoints: std::sync::atomic::AtomicBool,
     }
 
     type RtResult<T> = std::result::Result<T, RuntimeError>;
@@ -756,6 +699,15 @@ mod create_from_build_tests {
             })
         }
         async fn checkpoint(&self, _: &str, _: &str) -> RtResult<()> {
+            Ok(())
+        }
+        async fn delete_checkpoint(&self, _: &str, _: &str) -> RtResult<()> {
+            if self
+                .keeps_checkpoints
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(RuntimeError::Other("the engine is busy".into()));
+            }
             Ok(())
         }
         async fn fork(&self, _: &str, new_name: &str) -> RtResult<()> {
@@ -829,6 +781,7 @@ mod create_from_build_tests {
             port: guest.addr.port(),
             running: Mutex::default(),
             forks: Mutex::default(),
+            keeps_checkpoints: Default::default(),
         });
         let spaces = Spaces::builder()
             .home(home.path())
@@ -1076,5 +1029,25 @@ mod create_from_build_tests {
         assert_eq!(*f.rt.forks.lock().unwrap(), ["from-build"]);
         assert!(f.rt.running.lock().unwrap().is_empty(), "left running");
         assert!(f.spaces.sandboxes().get("from-build").await.is_err());
+    }
+
+    /// A build whose layer can't be deleted is not reported as deleted: it
+    /// stays listed, and deleting it again removes the layer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_build_whose_layer_stays_is_kept_until_it_goes() {
+        let f = fixture("fake").await;
+        let keeps = &f.rt.keeps_checkpoints;
+        keeps.store(true, std::sync::atomic::Ordering::SeqCst);
+        let e = f.spaces.delete_build("app").await.unwrap_err();
+        assert!(e.to_string().contains("the engine is busy"), "{e}");
+        assert_eq!(f.spaces.builds().unwrap().len(), 1);
+        keeps.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(f.spaces.delete_build("app").await.unwrap(), [LAYER]);
+        assert!(f.spaces.sandboxes().checkpoint_record(LAYER).is_none());
+        assert!(f.spaces.builds().unwrap().is_empty());
+        assert!(matches!(
+            f.spaces.delete_build("app").await,
+            Err(Error::NotFound(_))
+        ));
     }
 }

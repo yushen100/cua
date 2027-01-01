@@ -3,6 +3,7 @@
 
 //! macOS app enumeration via NSWorkspace and NSRunningApplication.
 
+pub(crate) mod defaults;
 pub(crate) mod launch_env;
 pub mod launch_helper;
 mod names;
@@ -107,7 +108,7 @@ pub fn list_running_apps() -> Vec<AppInfo> {
 
 /// Every pid the kernel currently has, via `proc_listallpids` (libproc, in
 /// libSystem — no entitlement, no extra dependency).
-fn all_pids() -> Vec<i32> {
+pub(crate) fn all_pids() -> Vec<i32> {
     extern "C" {
         fn proc_listallpids(buffer: *mut c_void, buffersize: i32) -> i32;
     }
@@ -129,6 +130,23 @@ fn all_pids() -> Vec<i32> {
         pids.retain(|p| *p > 0);
         pids
     }
+}
+
+fn running_pids_snapshot_from(pids: Vec<i32>) -> Option<Vec<i64>> {
+    let set: std::collections::BTreeSet<i64> = pids
+        .into_iter()
+        .filter(|pid| *pid > 0)
+        .map(i64::from)
+        .collect();
+    (!set.is_empty()).then(|| set.into_iter().collect())
+}
+
+/// Snapshot all positive currently running PIDs directly from the kernel
+/// process table (`proc_listallpids`), with zero WindowServer or `CGWindowList`
+/// IPC. Returns `None` when empty so `launch_app` ownership tracking fails
+/// closed.
+pub(crate) fn running_pids_snapshot() -> Option<Vec<i64>> {
+    running_pids_snapshot_from(all_pids())
 }
 
 /// The executable path of one live pid, via `proc_pidpath`. `None` when the
@@ -342,7 +360,7 @@ fn running_apps_from_processes(
 /// AppKit's view of the running apps: the fallback when the process table
 /// is unreadable.
 fn list_running_apps_native() -> Vec<AppInfo> {
-    enumerate_running_apps().0
+    enumerate_running_apps(false).0
 }
 
 /// Live `(pid, active, bundle path)` entries per bundle identifier.
@@ -362,7 +380,7 @@ type RunningAppStates = std::collections::HashMap<String, Vec<(i32, bool, Option
 ///   apps) run as `Accessory`, never enter the standalone list, and would
 ///   otherwise surface as `running = false / pid = 0` while windows and the
 ///   accessibility tree see the live process (#3060).
-fn enumerate_running_apps() -> (Vec<AppInfo>, RunningAppStates) {
+fn enumerate_running_apps(include_states: bool) -> (Vec<AppInfo>, RunningAppStates) {
     use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
 
     let mut standalone = Vec::new();
@@ -375,6 +393,10 @@ fn enumerate_running_apps() -> (Vec<AppInfo>, RunningAppStates) {
             if app.isTerminated() {
                 continue;
             }
+            let regular = app.activationPolicy() == NSApplicationActivationPolicy::Regular;
+            if !include_states && !regular {
+                continue;
+            }
             let pid = app.processIdentifier();
             if pid <= 0 {
                 continue;
@@ -384,16 +406,17 @@ fn enumerate_running_apps() -> (Vec<AppInfo>, RunningAppStates) {
                 .bundleURL()
                 .and_then(|url| url.path())
                 .map(|path| path.to_string());
-            if let Some(bid) = bundle_id.as_deref() {
-                if !bid.is_empty() {
-                    states.entry(bid.to_owned()).or_insert_with(Vec::new).push((
-                        pid,
-                        app.isActive(),
-                        launch_path.clone(),
-                    ));
-                }
+            if let Some(bid) = bundle_id
+                .as_deref()
+                .filter(|id| include_states && !id.is_empty())
+            {
+                states.entry(bid.to_owned()).or_insert_with(Vec::new).push((
+                    pid,
+                    app.isActive(),
+                    launch_path.clone(),
+                ));
             }
-            if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
+            if !regular {
                 continue;
             }
             let Some(name) = app.localizedName().map(|value| value.to_string()) else {
@@ -445,26 +468,33 @@ impl OpenRequest {
     }
 }
 
-/// Launch `app` through NSWorkspace, in the background, and return its pid.
+/// Launch `app` through NSWorkspace, in the background, and return its outcome.
 ///
 /// NSWorkspace names the process it started, so a helper with the same bundle
-/// id cannot be taken for it. An app without URLs gets an `aevt/oapp` event, or
-/// `aevt/rapp` when it already runs, so it opens a window without being
-/// activated. With URLs the hand-off sends its own `aevt/odoc`, and `oapp` on
-/// top of it makes
-/// `openURLs:withApplicationAtURL:` fail for apps in a Cryptex (Safari).
+/// id cannot be taken for it. When `request` is plain and a live instance
+/// already owns a visible layer-0 window, it is reused directly without
+/// spawning the launch helper. Otherwise an app without URLs gets an
+/// `aevt/oapp` event, or `aevt/rapp` when it already runs, so it opens a window
+/// without being activated. With URLs the hand-off sends its own `aevt/odoc`,
+/// and `oapp` on top of it makes `openURLs:withApplicationAtURL:` fail for apps
+/// in a Cryptex (Safari).
 pub(crate) fn open(
     app: AppLocator,
     request: &OpenRequest,
     deadline: Instant,
-) -> anyhow::Result<i32> {
+) -> anyhow::Result<nsworkspace::OpenOutcome> {
     let deadline = deadline.min(nsworkspace::launch_deadline(Instant::now(), None));
     // A bundle id is passed on as it is: a path would lose the Cryptex
     // metadata that Safari needs to start.
     let (app, bundle_id) = app.app_ref_and_bundle_id();
     let finder = bundle_id.as_deref();
     if finder.is_some_and(|id| request.opens_folders_in_finder(id)) {
-        return open_finder_folders(&request.urls, deadline);
+        let pid = open_finder_folders(&request.urls, deadline)?;
+        return Ok(nsworkspace::OpenOutcome {
+            pid,
+            reused_running: false,
+            cold_launched: false,
+        });
     }
     let config = nsworkspace::OpenConfig {
         arguments: request.arguments.clone(),
@@ -472,11 +502,26 @@ pub(crate) fn open(
         creates_new_instance: request.new_instance,
         apple_event_bundle_id: bundle_id.filter(|_| request.urls.is_empty()),
     };
-    let launched = match request.urls.as_slice() {
-        [] => nsworkspace::open_application_until(&app, &config, deadline),
-        urls => nsworkspace::open_urls_with_application_until(urls, &app, &config, deadline),
-    };
-    launched.with_context(|| format!("Failed to launch '{app}'"))
+    match request.urls.as_slice() {
+        [] => nsworkspace::open_application_outcome_until(&app, &config, deadline)
+            .with_context(|| format!("Failed to launch '{app}'")),
+        urls => {
+            let pre_pids = (!request.new_instance).then(|| {
+                all_pids()
+                    .into_iter()
+                    .collect::<std::collections::HashSet<i32>>()
+            });
+            let pid = nsworkspace::open_urls_with_application_until(urls, &app, &config, deadline)
+                .with_context(|| format!("Failed to launch '{app}'"))?;
+            let cold_launched = request.new_instance
+                || pre_pids.is_none_or(|pids| pids.is_empty() || !pids.contains(&pid));
+            Ok(nsworkspace::OpenOutcome {
+                pid,
+                reused_running: false,
+                cold_launched,
+            })
+        }
+    }
 }
 
 fn open_finder_folders(urls: &[String], deadline: Instant) -> anyhow::Result<i32> {
@@ -507,12 +552,24 @@ fn open_finder_folders(urls: &[String], deadline: Instant) -> anyhow::Result<i32
             .map_err(anyhow::Error::msg)?;
     }
 
-    list_running_apps()
+    running_finder_pid().ok_or_else(|| {
+        anyhow::anyhow!("Finder accepted the folder open request but is not running")
+    })
+}
+
+fn running_finder_pid() -> Option<i32> {
+    nsworkspace::running_pids_for_bundle("com.apple.finder")
         .into_iter()
-        .find(|app| app.bundle_id.as_deref() == Some("com.apple.finder") && app.pid > 0)
-        .map(|app| app.pid)
-        .ok_or_else(|| {
-            anyhow::anyhow!("Finder accepted the folder open request but is not running")
+        .min()
+        .or_else(|| {
+            all_pids()
+                .into_iter()
+                .filter(|&pid| {
+                    path_of_pid(pid)
+                        .as_deref()
+                        .is_some_and(|path| path.ends_with("/Finder.app/Contents/MacOS/Finder"))
+                })
+                .min()
         })
 }
 
@@ -695,7 +752,7 @@ pub fn list_all_apps() -> Vec<AppInfo> {
     // its cache can go stale in a long-lived daemon.
     let running = list_running_apps();
     let live: std::collections::HashSet<i32> = all_pids().into_iter().collect();
-    let (_, mut running_states) = enumerate_running_apps();
+    let (_, mut running_states) = enumerate_running_apps(true);
     if !live.is_empty() {
         for entries in running_states.values_mut() {
             entries.retain(|(pid, _, _)| live.contains(pid));
@@ -961,7 +1018,7 @@ fn plist_value(plist: &CFDictionary, key: &str) -> Option<CFType> {
 
 fn plist_string(plist: &CFDictionary, key: &str) -> Option<String> {
     let value = plist_value(plist, key)?.downcast::<CFString>()?;
-    let value = value.to_string().trim().to_owned();
+    let value = crate::ax::bindings::lossy_string(&value).trim().to_owned();
     (!value.is_empty()).then_some(value)
 }
 
@@ -977,7 +1034,7 @@ fn plist_flag(plist: &CFDictionary, key: &str) -> bool {
             && value.to_i64() == Some(1);
     }
     value.downcast::<CFString>().is_some_and(|value| {
-        let raw = value.to_string();
+        let raw = crate::ax::bindings::lossy_string(&value);
         let raw = raw.trim();
         raw == "1" || raw.eq_ignore_ascii_case("true")
     })
@@ -1059,6 +1116,7 @@ pub(crate) fn handle_workspace_invalidation_notification(name: &str) {
     crate::input::skylight::invalidate_primed_key_windows();
     if WORKSPACE_WINDOW_INVALIDATION_NOTIFICATIONS.contains(&name) {
         crate::windows::invalidate_window_description_cache();
+        crate::windows::invalidate_panel_negative_cache();
         crate::capture::invalidate_window_parent_cache();
         crate::capture::invalidate_visible_frame_cache();
     }
@@ -1347,6 +1405,13 @@ pub(crate) fn process_command(pid: i32) -> Option<String> {
     (!raw.is_empty()).then_some(raw)
 }
 
+/// The name and bundle id in the `Info.plist` of the bundle `exec_path` runs from.
+fn bundle_info_for_executable(exec_path: &str) -> Option<AppInfo> {
+    let app_path = bundle_root_of_executable(exec_path)?;
+    let plist = std::path::Path::new(app_path).join("Contents/Info.plist");
+    read_app_plist(&plist)
+}
+
 /// The name `[list_running_apps]` gives `pid` when it lists it, read from that
 /// process's own bundle; `None` when the process is not in an app bundle with a
 /// name and identifier, so it cannot be listed. A `Some` does not mean the pid
@@ -1354,9 +1419,49 @@ pub(crate) fn process_command(pid: i32) -> Option<String> {
 /// processes outside the app directories.
 pub(crate) fn bundle_name_for_pid(pid: i32) -> Option<String> {
     let exec_path = path_of_pid(pid)?;
-    let app_path = bundle_root_of_executable(&exec_path)?;
-    let plist = format!("{app_path}/Contents/Info.plist");
-    read_app_plist(std::path::Path::new(&plist)).map(|info| info.name)
+    bundle_info_for_executable(&exec_path).map(|info| info.name)
+}
+
+/// Display name and bundle identifier resolved directly for a single PID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PidIdentity {
+    pub(crate) name: Option<String>,
+    pub(crate) bundle_id: Option<String>,
+}
+
+/// Resolve `(name, bundle_id)` for a single live `pid` via `path_of_pid` and
+/// `Contents/Info.plist`, falling back to
+/// `NSRunningApplication::runningApplicationWithProcessIdentifier` only when
+/// the path or plist is unavailable. Avoids scanning the full process table or
+/// `CGWindowList`.
+pub(crate) fn app_identity_for_pid(pid: i32) -> Option<PidIdentity> {
+    if pid <= 0 {
+        return None;
+    }
+    let exec_path = path_of_pid(pid);
+    if let Some(info) = exec_path.as_deref().and_then(bundle_info_for_executable) {
+        let name = (!info.name.is_empty()).then_some(info.name);
+        let bundle_id = info.bundle_id.filter(|value| !value.is_empty());
+        if name.is_some() || bundle_id.is_some() {
+            return Some(PidIdentity { name, bundle_id });
+        }
+    }
+    if exec_path.is_none() && process_exists(pid).is_err() {
+        return None;
+    }
+    use objc2_app_kit::NSRunningApplication;
+    unsafe {
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+        let name = app
+            .localizedName()
+            .map(|value| value.to_string())
+            .filter(|value| !value.is_empty());
+        let bundle_id = app
+            .bundleIdentifier()
+            .map(|value| value.to_string())
+            .filter(|value| !value.is_empty());
+        (name.is_some() || bundle_id.is_some()).then_some(PidIdentity { name, bundle_id })
+    }
 }
 
 /// Maximum entries retained in the `(pid, start_stamp)` bundle-names LRU cache.
@@ -2616,5 +2721,49 @@ mod tests {
             );
             assert_eq!(names, vec![format!("App{pid}")]);
         }
+    }
+
+    #[test]
+    fn running_pids_snapshot_uses_all_pids_without_cgwindowlist_and_fails_closed() {
+        assert_eq!(super::running_pids_snapshot_from(Vec::new()), None);
+        assert_eq!(super::running_pids_snapshot_from(vec![0, -1]), None);
+        assert_eq!(
+            super::running_pids_snapshot_from(vec![-5, 0, 12, 42, 12]),
+            Some(vec![12, 42])
+        );
+
+        crate::windows::reset_thread_ipc_counters_for_test();
+        let snapshot = super::running_pids_snapshot().expect("kernel process table is non-empty");
+        assert_eq!(crate::windows::thread_ipc_counters_for_test(), (0, 0));
+        assert!(snapshot.contains(&(std::process::id() as i64)));
+        assert!(snapshot.iter().all(|&pid| pid > 0));
+    }
+
+    #[test]
+    fn app_identity_and_finder_pid_lookup_avoid_cgwindowlist() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents = dir.path().join("Sample.app/Contents");
+        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+        std::fs::write(
+            contents.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.Sample</string>
+  <key>CFBundleDisplayName</key><string>Sample App</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        let exe = contents.join("MacOS/Sample");
+
+        crate::windows::reset_thread_ipc_counters_for_test();
+        let info = super::bundle_info_for_executable(exe.to_str().unwrap())
+            .expect("Info.plist should resolve bundle identity");
+        assert_eq!(info.name, "Sample App");
+        assert_eq!(info.bundle_id.as_deref(), Some("com.example.Sample"));
+        assert_eq!(super::app_identity_for_pid(-1), None);
+        let _ = super::app_identity_for_pid(std::process::id() as i32);
+        let _ = super::running_finder_pid();
+        assert_eq!(crate::windows::thread_ipc_counters_for_test(), (0, 0));
     }
 }

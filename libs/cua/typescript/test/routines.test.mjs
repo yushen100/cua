@@ -366,6 +366,32 @@ test("stop and start during a tick leave one loop, and a stopped loop starts not
   assert.equal(ticks, 0)
 })
 
+test("a failing subscriber neither undoes a change nor crashes the process", async (t) => {
+  const unhandled = []
+  const onUnhandled = (e) => unhandled.push(e)
+  process.on("unhandledRejection", onUnhandled)
+  t.after(() => process.off("unhandledRejection", onUnhandled))
+  let release
+  const store = new RoutineStore(memoryStorage(), { fire: () => new Promise((resolve) => (release = resolve)) })
+  store.fireTimeoutSeconds = 0.02
+  let told = 0
+  store.subscribe(() => {
+    throw new Error("broken view")
+  })
+  store.subscribe(() => told++)
+  store.create({ botID: "bot", title: "A", prompt: "p", schedule: { kind: "everyMinutes", minutes: 1 }, now: t0 })
+  assert.equal(told, 1, "the other subscribers still hear of it")
+  assert.equal(store.routines.length, 1)
+  const fired = await store.tick(new Date(t0.getTime() + 61_000))
+  assert.deepEqual(fired.map((f) => f.firing.kind), ["failed"])
+  // The runner answers after its time limit: nobody awaits this any more.
+  release({ kind: "started", runId: "late" })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.deepEqual(unhandled, [])
+  assert.equal(store.routines[0].lastRunID, "late")
+  assert.ok(store.log.some((l) => l.firing.kind === "failed" && /broken view/.test(l.firing.reason)))
+})
+
 class Messenger {
   delivered = []
   replies = new Map()
@@ -574,4 +600,79 @@ test("a bot removed while a message goes out does not get it", async () => {
   release()
   await last
   assert.deepEqual(told, ["ada"])
+})
+
+/** A messenger whose reads wait: `reads[i].answer(text)` ends the i-th one. */
+function slowReplies() {
+  const reads = []
+  return {
+    reads,
+    deliver: async (_text, botID) => ({ botID, accepted: true, reason: "" }),
+    latestReply: (botID) => new Promise((answer) => reads.push({ botID, answer })),
+    isWorking: () => false,
+    displayName: (id) => id,
+  }
+}
+const settle = () => new Promise((resolve) => setImmediate(resolve))
+const said = (chat) => chat.messages.filter((l) => l.speaker.kind === "bot").map((l) => `${l.speaker.botID}: ${l.text}`)
+
+for (const [name, first, second] of [
+  ["the older poll answers last", 1, 0],
+  ["the newer poll answers last", 0, 1],
+]) {
+  test(`overlapping polls add a reply once and in order: ${name}`, async () => {
+    const m = slowReplies()
+    const store = new GroupChatStore(m)
+    const chat = store.create("Launch", ["ada", "bo"])
+    const polls = [store.collectReplies(chat.id), store.collectReplies(chat.id)]
+    // Both ask ada; the one that answers first saw her newer reply.
+    m.reads[first].answer("tested")
+    await settle()
+    m.reads[second].answer("shipped")
+    await settle()
+    for (const r of m.reads.slice(2)) r.answer(undefined)
+    const added = (await Promise.all(polls)).flat()
+    assert.deepEqual(said(chat), ["ada: tested"], "an outdated reply is not added after a newer one")
+    assert.deepEqual(added.map((l) => l.text), ["tested"])
+
+    const next = store.collectReplies(chat.id)
+    m.reads.at(-1).answer("tested")
+    await settle()
+    m.reads.at(-1).answer(undefined)
+    assert.deepEqual(await next, [], "the newest reply is not added again")
+    assert.deepEqual(said(chat), ["ada: tested"])
+  })
+}
+
+test("a poll that never ends does not hold back the next one", async () => {
+  const m = slowReplies()
+  const store = new GroupChatStore(m)
+  const chat = store.create("Launch", ["ada", "bo"])
+  void store.collectReplies(chat.id)
+  const next = store.collectReplies(chat.id)
+  m.reads[1].answer("shipped")
+  await settle()
+  m.reads[2].answer("reviewed")
+  assert.equal((await next).length, 2)
+  assert.deepEqual(said(chat), ["ada: shipped", "bo: reviewed"])
+})
+
+test("a bot removed while replies are read adds nothing to the chat it left", async () => {
+  const m = slowReplies()
+  const store = new GroupChatStore(m)
+  const chat = store.create("Launch", ["ada", "bo", "cy", "di"])
+  const poll = store.collectReplies(chat.id)
+  store.remove("ada", chat.id)
+  store.remove("bo", chat.id)
+  m.reads[0].answer("from ada, after leaving")
+  await settle()
+  assert.deepEqual(m.reads.map((r) => r.botID), ["ada", "cy"], "bo left before being asked")
+  m.reads[1].answer("shipped")
+  await settle()
+
+  // A group deleted meanwhile takes no more lines, and asks nobody else.
+  store.delete(chat.id)
+  m.reads[2].answer("too late")
+  assert.deepEqual((await poll).map((l) => l.text), ["shipped"])
+  assert.deepEqual(said(chat), ["cy: shipped"])
 })

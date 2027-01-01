@@ -527,6 +527,36 @@ async fn path_like_sandbox_ids_are_a_400_not_a_lookup() {
     assert_eq!(r.status(), 404);
 }
 
+/// A second gateway that cannot start (its port is taken) leaves the files to
+/// the one that runs: its sandboxes are still saved.
+#[tokio::test]
+async fn a_start_that_finds_its_port_taken_does_not_stop_the_saves() {
+    let g = start(&[]).await;
+    let mut o = GatewayOptions::new(Provider::E2b);
+    o.listen = g.gw.api_addr;
+    o.host_port = 0;
+    o.dir = Some(g.gw.dir.clone());
+    assert!(Gateway::start(o, Some(g.mock.clone())).await.is_err());
+    let r = reqwest::Client::new()
+        .post(format!("http://{}/sandboxes", g.gw.api_addr))
+        .header("x-api-key", &g.gw.api_key)
+        .json(&json!({"templateID": "base"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let v: Value = r.json().await.unwrap();
+    let id = v["sandboxID"].as_str().unwrap();
+    let state = g.gw.dir.join("state.json");
+    for _ in 0..100 {
+        if std::fs::read_to_string(&state).is_ok_and(|s| s.contains(id)) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the sandbox was never saved");
+}
+
 /// Creates fork a booted, prepared base instead of booting each: one boot
 /// for the shape however many creates (and however concurrent), the base is
 /// not a snapshot a client can see, and a base that cannot be forked falls
@@ -1194,4 +1224,64 @@ async fn native_file_calls_give_what_they_make_to_the_user() {
     // created was looked up as root.
     assert_eq!(st.observed.run_as_of("MakeDir", "/tmp/moved"), ["root"]);
     assert_eq!(st.observed.run_as_of("Stat", "/tmp/new"), ["root"]);
+}
+
+/// What a template's `RUN` prints is read in chunks that end anywhere, also
+/// inside a character; the build log the SDK shows has the text as printed.
+#[tokio::test]
+async fn a_template_build_log_keeps_characters_split_between_chunks() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::time::Duration;
+    let g = start(&[]).await;
+    let send = |r: reqwest::RequestBuilder| async {
+        let r = r.header("x-api-key", &g.gw.api_key).send().await.unwrap();
+        assert!(r.status().is_success(), "{}", r.status());
+        r.json::<Value>().await.unwrap_or_default()
+    };
+    let made = send(
+        g.http
+            .post(format!("{}/v3/templates", g.base))
+            .json(&json!({"name": "unicode"})),
+    )
+    .await;
+    let (tid, bid) = (
+        made["templateID"].as_str().unwrap(),
+        made["buildID"].as_str().unwrap(),
+    );
+    // The first step gives this test time to set how the Space prints.
+    let body = json!({"steps": [
+        {"type": "RUN", "args": ["sleep 1000"]},
+        {"type": "RUN", "args": ["echo caf\u{e9} \u{65e5}\u{672c} \u{1f600}"]},
+    ]});
+    let build = format!("{}/v2/templates/{tid}/builds/{bid}", g.base);
+    send(g.http.post(&build).json(&body)).await;
+    let name = format!("e2b-tb-{}", &bid[..8]);
+    let status = format!("{}/templates/{tid}/builds/{bid}/status", g.base);
+    let done = async {
+        let state = loop {
+            if let Some(s) = g.mock.state(&name).await {
+                break s;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        state.output_chunk.store(1, SeqCst);
+        loop {
+            let s = send(g.http.get(&status)).await;
+            if s["status"] == "ready" || s["status"] == "error" {
+                break s;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let s = tokio::time::timeout(Duration::from_secs(30), done)
+        .await
+        .expect("the build ended");
+    assert_eq!(s["status"], "ready", "{s}");
+    let logs = s["logEntries"].as_array().unwrap();
+    let printed: Vec<&str> = logs
+        .iter()
+        .filter_map(|l| l["message"].as_str()?.split_once("[stdout]: "))
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(printed, ["caf\u{e9} \u{65e5}\u{672c} \u{1f600}"]);
 }

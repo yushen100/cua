@@ -18,6 +18,7 @@ use cua_spacesd_client::{
     create_host_dir_under, pb,
 };
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -52,7 +53,9 @@ impl Conflict {
 /// Options for [`Space::send_file`].
 #[derive(Clone, Debug)]
 pub struct SendFileOptions {
-    /// Subdirectory of `~/Downloads` (`""` = Downloads itself).
+    /// Subdirectory of `~/Downloads` (`""` = Downloads itself), relative and
+    /// `/`-separated on every guest OS. One with a `.` or `..` segment, a `\`
+    /// or a NUL is refused before anything is read.
     pub subdir: String,
     /// Honor ignore files when sending a folder. Default true.
     pub respect_ignore_files: bool,
@@ -370,10 +373,24 @@ pub fn downloads_subdir(target: Option<&str>, home: Option<&str>) -> Result<Stri
 }
 
 fn check_relative(rest: &str, original: &str) -> Result<String> {
-    if rest.split('/').any(|seg| seg == ".." || seg == ".") {
-        return Err(Error::invalid(format!(
-            "target_directory {original:?} must not contain `.` or `..`"
-        )));
+    let refused = |why: &str| {
+        Err(Error::invalid(format!(
+            "target_directory {original:?} must {why}"
+        )))
+    };
+    if rest.starts_with('/') {
+        return refused("be relative to ~/Downloads");
+    }
+    // `\` splits here only so that `..\x` gets the `..` message.
+    if rest.split(['/', '\\']).any(|seg| seg == ".." || seg == ".") {
+        return refused("not contain `.` or `..`");
+    }
+    // Every guest refuses these, whatever its OS.
+    if rest.contains('\\') {
+        return refused("separate folders with `/`, not `\\`");
+    }
+    if rest.contains('\0') {
+        return refused("not contain a NUL character");
     }
     Ok(rest.to_string())
 }
@@ -417,6 +434,8 @@ impl Space {
         local: &Path,
         options: SendFileOptions,
     ) -> Result<SendFileReport> {
+        // The guest checks this too, but only once every file has been hashed.
+        check_relative(&options.subdir, &options.subdir)?;
         check_host_readable(local).await?;
         let meta = tokio::fs::metadata(local)
             .await
@@ -452,7 +471,7 @@ impl Space {
 
         // Host digests first: the guest checks every file against them.
         let mut declared = Vec::with_capacity(entries.len());
-        let mut host_sha = std::collections::HashMap::new();
+        let mut host_sha = HashMap::new();
         for e in &entries {
             let sha = if e.is_dir {
                 String::new()
@@ -513,40 +532,8 @@ impl Space {
             }
         };
 
-        // Verify: every accepted file must have landed with our digest.
-        let accepted_files: Vec<&pb::TransferEntry> =
-            begun.accepted.iter().filter(|e| !e.directory).collect();
-        let mut files = Vec::new();
-        let mut bytes = 0;
-        let mut unmatched: Vec<String> = Vec::new();
-        for e in &accepted_files {
-            let want = host_sha.get(&e.relative_path).cloned().unwrap_or_default();
-            if committed.skipped.iter().any(|s| s == &e.relative_path) {
-                continue;
-            }
-            match committed.files.iter().find(|f| {
-                f.sha256.eq_ignore_ascii_case(&want)
-                    && f.size == e.size
-                    && !files.iter().any(|g: &SentFile| g.path == f.path)
-            }) {
-                Some(f) => {
-                    bytes += f.size;
-                    files.push(SentFile {
-                        path: f.path.clone(),
-                        size: f.size,
-                        sha256: f.sha256.clone(),
-                    });
-                }
-                None => unmatched.push(e.relative_path.clone()),
-            }
-        }
-        if !unmatched.is_empty() {
-            return Err(Error::Transfer(format!(
-                "{} file(s) did not land intact in the Space: {}",
-                unmatched.len(),
-                unmatched.join(", ")
-            )));
-        }
+        let files = landed(&begun.accepted, &host_sha, &committed)?;
+        let bytes = files.iter().map(|f| f.size).sum();
         let mut all_skipped = skipped;
         all_skipped.extend(begun.ignored.iter().cloned());
         let dest = format!("{}/{}", committed.destination.trim_end_matches('/'), name);
@@ -579,26 +566,27 @@ impl Space {
             0 => DEFAULT_SEND_CHUNK,
             n => n.min(MAX_SEND_CHUNK),
         };
+        let sources: HashMap<&str, &WalkEntry> =
+            entries.iter().map(|e| (e.rel.as_str(), e)).collect();
+        let progress: HashMap<usize, u64> = begun
+            .progress
+            .iter()
+            .map(|p| (p.index as usize, p.received_bytes))
+            .collect();
         let mut teleport = self.spacesd()?.teleport();
         for (index, accepted) in begun.accepted.iter().enumerate() {
             if accepted.directory || accepted.size == 0 {
                 continue;
             }
-            let source = entries
-                .iter()
-                .find(|e| e.rel == accepted.relative_path)
+            let source = sources
+                .get(accepted.relative_path.as_str())
                 .ok_or_else(|| {
                     Error::Transfer(format!(
                         "the Space accepted {:?}, which was never declared",
                         accepted.relative_path
                     ))
                 })?;
-            let mut offset = begun
-                .progress
-                .iter()
-                .find(|p| p.index as usize == index)
-                .map(|p| p.received_bytes)
-                .unwrap_or(0);
+            let mut offset = progress.get(&index).copied().unwrap_or(0);
             let mut file = tokio::fs::File::open(&source.path).await?;
             file.seek(std::io::SeekFrom::Start(offset)).await?;
             let mut buf = vec![0u8; chunk];
@@ -902,6 +890,54 @@ async fn create_new_dir(path: &Path) -> Result<PathBuf> {
         .into())
 }
 
+/// The files of a transfer as they landed: one per `accepted` file the guest
+/// did not skip, with the size and the digest it has on this host (`host_sha`,
+/// by relative path). An error names those that did not land so.
+fn landed(
+    accepted: &[pb::TransferEntry],
+    host_sha: &HashMap<String, String>,
+    committed: &pb::CommitReceiveFilesResponse,
+) -> Result<Vec<SentFile>> {
+    let skipped: HashSet<&str> = committed.skipped.iter().map(String::as_str).collect();
+    // Files are matched by content (a name may have changed on the way), each
+    // path once. Many may have the same content.
+    let mut paths = HashSet::new();
+    let mut by_content: HashMap<(String, u64), VecDeque<&pb::ReceivedFile>> = HashMap::new();
+    for f in &committed.files {
+        if paths.insert(f.path.as_str()) {
+            let content = (f.sha256.to_ascii_lowercase(), f.size);
+            by_content.entry(content).or_default().push_back(f);
+        }
+    }
+    let mut files = Vec::new();
+    let mut unmatched: Vec<&str> = Vec::new();
+    for e in accepted.iter().filter(|e| !e.directory) {
+        if skipped.contains(e.relative_path.as_str()) {
+            continue;
+        }
+        let want = host_sha.get(&e.relative_path).cloned().unwrap_or_default();
+        match by_content
+            .get_mut(&(want, e.size))
+            .and_then(VecDeque::pop_front)
+        {
+            Some(f) => files.push(SentFile {
+                path: f.path.clone(),
+                size: f.size,
+                sha256: f.sha256.clone(),
+            }),
+            None => unmatched.push(&e.relative_path),
+        }
+    }
+    if !unmatched.is_empty() {
+        return Err(Error::Transfer(format!(
+            "{} file(s) did not land intact in the Space: {}",
+            unmatched.len(),
+            unmatched.join(", ")
+        )));
+    }
+    Ok(files)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -966,6 +1002,67 @@ mod tests {
             protected_folder(Path::new("/Users/me/Documents/a"), None),
             None
         );
+    }
+
+    /// A Python project has thousands of empty `__init__.py`: each is matched
+    /// to a file of its own, without comparing every one with every other.
+    #[tokio::test]
+    async fn a_folder_of_equal_files_is_sent_and_checked_quickly() {
+        const FILES: usize = 4000;
+        let guest = cua_spacesd_client::testing::MockServer::start(Default::default()).await;
+        let home = tempfile::tempdir().unwrap();
+        let spaces = crate::Spaces::builder().home(home.path()).build();
+        let added = spaces.add(&guest.url(), None, None).await.unwrap();
+        let space = spaces.space(&added.id).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pkg");
+        std::fs::create_dir(&root).unwrap();
+        for i in 0..FILES {
+            std::fs::write(root.join(format!("{i}.py")), "").unwrap();
+        }
+        let started = std::time::Instant::now();
+        let sent = space.send_file(&root, Default::default()).await.unwrap();
+        let took = started.elapsed();
+        let paths: std::collections::BTreeSet<&str> =
+            sent.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths.len(), FILES);
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+    }
+
+    #[test]
+    fn a_sent_file_lands_with_its_content_or_is_named() {
+        let entry = |name: &str, size| pb::TransferEntry {
+            relative_path: name.into(),
+            size,
+            ..Default::default()
+        };
+        let file = |path: &str, size, sha: &str| pb::ReceivedFile {
+            path: path.into(),
+            size,
+            sha256: sha.into(),
+        };
+        let accepted = [entry("a", 1), entry("b", 1), entry("c", 2), entry("d", 1)];
+        let sha = [("a", "aa"), ("b", "aa"), ("c", "cc"), ("d", "aa")]
+            .map(|(n, s)| (n.to_string(), s.to_string()))
+            .into();
+        let mut committed = pb::CommitReceiveFilesResponse {
+            files: vec![
+                file("/a", 1, "AA"),
+                file("/b (1)", 1, "aa"),
+                file("/c", 2, "cc"),
+            ],
+            skipped: vec!["d".into()],
+            ..Default::default()
+        };
+        let paths = |c: &pb::CommitReceiveFilesResponse| {
+            landed(&accepted, &sha, c).map(|f| f.into_iter().map(|f| f.path).collect::<Vec<_>>())
+        };
+        assert_eq!(paths(&committed).unwrap(), ["/a", "/b (1)", "/c"]);
+        // One file told of twice, and one of another size.
+        committed.files[1] = file("/a", 1, "aa");
+        committed.files[2].size = 3;
+        let e = paths(&committed).unwrap_err().to_string();
+        assert!(e.contains("2 file(s)") && e.ends_with(": b, c"), "{e}");
     }
 
     fn hangs(_: &Path) -> std::io::Result<()> {
@@ -1129,6 +1226,68 @@ mod tests {
                 downloads_subdir(Some(bad), Some("/home/cua")).is_err(),
                 "{bad}"
             );
+        }
+    }
+
+    /// The guest refuses these as well; the host says so first, and how to
+    /// write the target instead.
+    #[test]
+    fn targets_the_guest_would_refuse_are_refused_on_the_host() {
+        for (bad, why) in [
+            ("..\\x", "must not contain `.` or `..`"),
+            ("a\\..\\b", "must not contain `.` or `..`"),
+            ("a\\.\\b", "must not contain `.` or `..`"),
+            ("a/..\\b", "must not contain `.` or `..`"),
+            ("a\\../b", "must not contain `.` or `..`"),
+            ("~/Downloads/a\\..\\b", "must not contain `.` or `..`"),
+            (
+                "/home/cua/Downloads/a\\..\\b",
+                "must not contain `.` or `..`",
+            ),
+            ("a\\b", "must separate folders with `/`"),
+            ("a\\", "must separate folders with `/`"),
+            ("~/Downloads/a\\b", "must separate folders with `/`"),
+            ("/home/cua/Downloads/a\\b", "must separate folders with `/`"),
+            ("a\0b", "must not contain a NUL"),
+            ("~/Downloads/a\0b", "must not contain a NUL"),
+        ] {
+            let e = downloads_subdir(Some(bad), Some("/home/cua")).unwrap_err();
+            assert_eq!(e.tag(), "invalid_argument", "{bad:?}");
+            assert!(e.to_string().contains(why), "{bad:?}: {e}");
+        }
+    }
+
+    /// Callers that fill in [`SendFileOptions`] themselves get the same
+    /// check. The source does not exist, so an error about the target shows
+    /// that it came before any read.
+    #[tokio::test]
+    async fn send_file_checks_the_subdir_before_it_reads_the_source() {
+        let guest = cua_spacesd_client::testing::MockServer::start(Default::default()).await;
+        let home = tempfile::tempdir().unwrap();
+        let spaces = crate::Spaces::builder().home(home.path()).build();
+        let added = spaces.add(&guest.url(), None, None).await.unwrap();
+        let space = spaces.space(&added.id).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let to = |subdir: &str| SendFileOptions {
+            subdir: subdir.into(),
+            ..Default::default()
+        };
+
+        let missing = dir.path().join("missing");
+        for bad in ["a\\b", "..\\x", "../x", "a/../b", "a\0b", "/etc"] {
+            let e = space.send_file(&missing, to(bad)).await.unwrap_err();
+            assert_eq!(e.tag(), "invalid_argument", "{bad:?}");
+            assert!(e.to_string().contains("target_directory"), "{bad:?}: {e}");
+        }
+
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "hi").unwrap();
+        for (subdir, landed) in [
+            ("", "/Downloads/note.txt"),
+            ("in/box", "/Downloads/in/box/note.txt"),
+        ] {
+            let sent = space.send_file(&file, to(subdir)).await.unwrap();
+            assert!(sent.dest.ends_with(landed), "{}", sent.dest);
         }
     }
 }

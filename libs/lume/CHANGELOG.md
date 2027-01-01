@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.11.25](https://github.com/trycua/cua/compare/lume-v0.11.24...lume-v0.11.25) (2026-12-31)
+
+
+### Bug Fixes
+
+* **lume:** end orphaned --vsock-unix connections and close them on the VM queue ([#11584](https://github.com/trycua/cua/issues/11584)) ([daed777](https://github.com/trycua/cua/commit/daed777d775a0ee1c2506160db91ea971178775b))
+
+## [0.11.24](https://github.com/trycua/cua/compare/lume-v0.11.23...lume-v0.11.24) (2026-12-30)
+
+
+### Bug Fixes
+
+* **lume,lumier:** count every running VM and stop silent setup failures ([#11454](https://github.com/trycua/cua/issues/11454)) ([743fa8f](https://github.com/trycua/cua/commit/743fa8f02eeec07946ec116c2063d78b32edf8bc))
+
 ## [0.11.23](https://github.com/trycua/cua/compare/lume-v0.11.22...lume-v0.11.23) (2026-12-30)
 
 

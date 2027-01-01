@@ -40,13 +40,13 @@ use futures_util::StreamExt;
 use http::{Request, Response};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     net::SocketAddr,
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -311,7 +311,9 @@ impl Proc {
 pub type AgentRunsPage = fn(&str) -> pb::ListAgentRunsResponse;
 
 /// What a test answers for a `sh -c` line: exit code, stdout and stderr, or
-/// `None` to leave the line to the mock.
+/// `None` to leave the line to the mock. On a multi-thread runtime it may block
+/// while the mock serves other calls; on a current-thread one nothing else runs
+/// until it returns.
 pub type ScriptHandler =
     Arc<dyn Fn(&MockState, &str) -> Option<(i32, Vec<u8>, Vec<u8>)> + Send + Sync>;
 
@@ -400,6 +402,9 @@ pub struct MockState {
     /// In-progress teleport imports by id.
     teleport_uploads: Mutex<HashMap<String, TeleportUpload>>,
     teleport_imports: Mutex<Vec<TeleportImport>>,
+    /// The import offsets already refused once, while every chunk is
+    /// ([`MockState::interrupt_every_teleport_chunk_once`]).
+    teleport_interruptions: Mutex<Option<HashSet<u64>>>,
     /// In-progress file transfers by id.
     transfers: Mutex<HashMap<String, FileTransfer>>,
     /// `TeleportService.WipeImport` requests, in order.
@@ -431,6 +436,10 @@ pub struct MockState {
     /// `(text, stdout)`: a process whose arguments contain `text` prints
     /// `stdout` and exits 0, for scripts the mock does not simulate.
     pub canned_output: Mutex<Vec<(String, String)>>,
+    /// The most bytes of output one event carries (0: each write whole), as
+    /// the reads of a real guest end anywhere. The events are sent a moment
+    /// apart: the client joins the ones that arrive together.
+    pub output_chunk: AtomicUsize,
     /// Answers a `sh -c LINE` process before the simulated programs do, for
     /// tests that need a script's real effect ([`ScriptHandler`]).
     pub script_handler: Mutex<Option<ScriptHandler>>,
@@ -598,6 +607,12 @@ impl MockState {
         self.teleport_imports.lock().unwrap().clone()
     }
 
+    /// From now on the first `ImportSession` call at each offset fails with
+    /// `Unavailable` and takes nothing, as over a link that keeps dropping.
+    pub fn interrupt_every_teleport_chunk_once(&self) {
+        *self.teleport_interruptions.lock().unwrap() = Some(HashSet::new());
+    }
+
     /// `TeleportService.WipeImport` requests received, in order.
     pub fn teleport_wipes(&self) -> Vec<pb::WipeImportRequest> {
         self.teleport_wipes.lock().unwrap().clone()
@@ -730,6 +745,24 @@ impl MockState {
                 return Err(Status::invalid_argument("metadata outside the limits"));
             }
         }
+        // Like the real server: append adds to the file (the digest covers
+        // the bytes of this write), create-new refuses an existing file.
+        let existing = self.files.lock().unwrap().get(&header.path).cloned();
+        let data = match (pb::WriteMode::try_from(header.mode), existing) {
+            (Ok(pb::WriteMode::Append), Some(mut before)) => {
+                before.extend_from_slice(&data);
+                before
+            }
+            (Ok(pb::WriteMode::CreateNew), Some(_)) => {
+                return Err(fs_err(
+                    pb::ErrorReason::PathExists,
+                    tonic::Code::AlreadyExists,
+                    "exists",
+                    &[],
+                ));
+            }
+            _ => data,
+        };
         self.put_file(&header.path, data);
         let mut attrs = FileAttrs {
             owner: if header.run_as.is_empty() {
@@ -1493,6 +1526,18 @@ enum Script {
     Unknown(String),
 }
 
+/// Runs a test's code that may block. A blocked worker keeps the task it was to
+/// run next from the other workers: when that is the connection's, every call
+/// on the connection waits for the one that blocks.
+fn may_block<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::current().runtime_flavor() {
+        // There is no other worker to take over, and `block_in_place` panics.
+        RuntimeFlavor::CurrentThread => f(),
+        _ => tokio::task::block_in_place(f),
+    }
+}
+
 /// `whoami`, `id -un` and `id -u` answer for `user`.
 fn parse_script(cfg: &pb::ProcessConfig, user: &str) -> Script {
     let shell = cfg.command.ends_with("sh") || cfg.command.ends_with("bash");
@@ -1586,9 +1631,14 @@ impl Svc {
     fn emit(&self, pid: u32, kind: u8, data: Vec<u8>) {
         let mut procs = self.0.procs.lock().unwrap();
         if let Some(p) = procs.get_mut(&pid) {
-            let off = p.end_offset;
-            p.end_offset += data.len() as u64;
-            p.output.push((off, kind, data));
+            let size = match self.0.output_chunk.load(Ordering::Relaxed) {
+                0 => data.len().max(1),
+                n => n,
+            };
+            for chunk in data.chunks(size) {
+                p.output.push((p.end_offset, kind, chunk.to_vec()));
+                p.end_offset += chunk.len() as u64;
+            }
             // Enforce the scrollback ring.
             while p.output.len() > 1 && p.end_offset - p.output[0].0 > p.scrollback {
                 p.output.remove(0);
@@ -1728,6 +1778,9 @@ impl Svc {
                     if tx.send(Ok(send(ev))).await.is_err() {
                         return;
                     }
+                    if svc.0.output_chunk.load(Ordering::Relaxed) > 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
                 }
                 if let Some(end) = end {
                     guard.2 = false;
@@ -1786,7 +1839,7 @@ impl ProcessService for Svc {
         let handler = self.0.script_handler.lock().unwrap().clone();
         let handled = handler.and_then(|answer| {
             let line = run.args.iter().find(|a| !a.starts_with('-'))?;
-            let (code, stdout, stderr) = answer(&self.0, line)?;
+            let (code, stdout, stderr) = may_block(|| answer(&self.0, line))?;
             Some(Script::Answered(code, stdout, stderr))
         });
         let script = handled
@@ -2519,24 +2572,6 @@ impl FilesystemService for Svc {
             ));
         }
         let size = data.len() as u64;
-        // Like the real server: append adds to the file (the digest covers
-        // the bytes of this write), create-new refuses an existing file.
-        let existing = self.0.files.lock().unwrap().get(&header.path).cloned();
-        let data = match (pb::WriteMode::try_from(header.mode), existing) {
-            (Ok(pb::WriteMode::Append), Some(mut before)) => {
-                before.extend_from_slice(&data);
-                before
-            }
-            (Ok(pb::WriteMode::CreateNew), Some(_)) => {
-                return Err(fs_err(
-                    pb::ErrorReason::PathExists,
-                    tonic::Code::AlreadyExists,
-                    "exists",
-                    &[],
-                ));
-            }
-            _ => data,
-        };
         self.0.write_as(&header, data)?;
         Ok(tonic::Response::new(pb::WriteFileResponse {
             entry: Some(self.0.entry_for(
@@ -3368,6 +3403,11 @@ impl TeleportService for Svc {
         req: tonic::Request<pb::ImportSessionRequest>,
     ) -> Result<tonic::Response<pb::ImportSessionResponse>, Status> {
         let req = req.into_inner();
+        if let Some(refused) = &mut *self.0.teleport_interruptions.lock().unwrap()
+            && refused.insert(req.offset)
+        {
+            return Err(Status::unavailable("interrupted by the test"));
+        }
         let mut uploads = self.0.teleport_uploads.lock().unwrap();
         if req.offset == 0 {
             uploads

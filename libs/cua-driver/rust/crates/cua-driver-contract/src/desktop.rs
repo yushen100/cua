@@ -8,12 +8,12 @@
 //! do not replace the richer platform-owned runtime schemas.
 
 use crate::{
-    outputs::DesktopObservation, ActionResult, ClickInput, ClipboardReadInput, ClipboardReadOutput,
-    ClipboardWriteInput, ClipboardWriteOutput, CursorAction, CursorSemantics, DragInput,
-    GetDesktopStateInput, GetWindowStateInput, HoverInput, InvokeMenuInput, ListAppsInput,
-    ListAppsOutput, ListWindowsInput, ListWindowsOutput, Platform, PressKeyInput, SchemaMode,
-    ScrollInput, SetWindowFrameInput, ToolAnnotations, ToolContract, ToolInput, ToolOutput,
-    TypeTextInput, WindowStateOutput,
+    outputs::DesktopObservation, ActionResult, AppDiscoveryInput, AppDiscoveryOutput, ClickInput,
+    ClipboardReadInput, ClipboardReadOutput, ClipboardWriteInput, ClipboardWriteOutput,
+    CursorAction, CursorSemantics, DragInput, GetDesktopStateInput, GetWindowStateInput,
+    HoverInput, InvokeMenuInput, ListWindowsInput, ListWindowsOutput, Platform, PressKeyInput,
+    SchemaMode, ScrollInput, SetWindowFrameInput, ToolAnnotations, ToolContract, ToolInput,
+    ToolOutput, TypeTextInput, WindowStateOutput,
 };
 
 const ALL_PLATFORMS: [Platform; 3] = [Platform::Macos, Platform::Windows, Platform::Linux];
@@ -28,6 +28,11 @@ pub fn contracts() -> Vec<ToolContract> {
             "Read the session lock state, or wait for a change with after and timeout_ms.",
             "screen.lock",
         ),
+        ambient::<crate::BrowserWindowTabsInput, crate::BrowserWindowTabs>(
+            "Inspect one native browser window through accessibility only. Private or unverified windows expose no tabs or page. URLs are HTTP(S) origins. No browser debugging session is needed.",
+            "accessibility.browser.tabs",
+        ),
+        select_browser_tab(),
         list_apps(),
         list_windows(),
         get_window_state(),
@@ -62,10 +67,27 @@ fn ambient<I: ToolInput, O: ToolOutput>(description: &str, capability: &str) -> 
     definition
 }
 
+fn select_browser_tab() -> ToolContract {
+    let mut definition = contract::<crate::SelectBrowserTabInput, crate::BrowserTabSelection>(
+        crate::SelectBrowserTabInput::TOOL_NAME,
+        "Select a tab in one exact window by the opaque tab_ref from browser_window_tabs. Uses native accessibility and verifies selection. May activate the window.",
+        &["accessibility.browser.select_tab"],
+        ToolAnnotations {
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            open_world: true,
+        },
+        CursorAction::App,
+    );
+    definition.schema_mode = SchemaMode::CanonicalRuntime;
+    definition
+}
+
 fn list_apps() -> ToolContract {
-    contract::<ListAppsInput, ListAppsOutput>(
+    contract::<AppDiscoveryInput, AppDiscoveryOutput>(
         "list_apps",
-        "Discover installed and running native applications.",
+        "Discover installed and running applications and the user's default or preferred apps.",
         &["app.list"],
         ToolAnnotations {
             read_only: true,
@@ -158,7 +180,8 @@ pub fn capture_filter_schema() -> serde_json::Value {
         "properties": {
             "exclude_bundle_ids": {"type":"array","items":{"type":"string","minLength":1},"description":"Bundle IDs, process names, or WM_CLASS identifiers, including dotted helpers."},
             "exclude_pids": {"type":"array","items":{"type":"integer","minimum":1}},
-            "include_window_ids": {"type":"array","minItems":1,"items":{"type":"integer","minimum":1},"description":"Only these exact native window IDs may appear."}
+            "include_window_ids": {"type":"array","minItems":1,"items":{"type":"integer","minimum":1},"description":"Only these exact native window IDs may appear."},
+            "include_menu_bar": {"type":"boolean","default":false,"description":"Let a filtered macOS display capture show the menu bar, which it otherwise leaves out. The driver still leaves it out unless it can verify that no excluded app owns the menu bar or a status item. Cannot be combined with include_window_ids. No effect on window captures or on other platforms."}
         }
     })
 }

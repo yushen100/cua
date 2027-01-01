@@ -3,7 +3,8 @@
 
 use super::{element::*, hit_test::*, link::*, *};
 use crate::{
-    ax::{bindings, exact_target::AxWindowId},
+    ax::{bindings, exact_target::AxWindowId, web_effect::PageChange},
+    element_effect::toggle_press_shows,
     events::AxWait,
     os::gate,
     window_change_detector::{Changes, WindowEvent},
@@ -145,6 +146,35 @@ fn a_suspected_noop_escalates_unless_the_press_opened_a_window() {
     assert_eq!(clicked(true, confirmed()).noop_suspicion(), None);
     let unadvertised = Some(NoopSuspicion::UnadvertisedAction);
     assert_eq!(clicked(true, sent()).noop_suspicion(), unadvertised);
+}
+
+#[test]
+fn only_the_control_can_confirm_a_web_press() {
+    for (page, effect) in [
+        (PageChange::Changed, ActionEffect::Unverifiable),
+        (PageChange::Unknown, ActionEffect::Unverifiable),
+        (PageChange::Unchanged, ActionEffect::SuspectedNoop),
+    ] {
+        let mut click = Clicked {
+            page,
+            ..Clicked::from(sent())
+        };
+        let suspicion = click.noop_suspicion();
+        assert_eq!(suspected(sent(), suspicion).record.effect, effect);
+        click.sent = press::Change::Control.confirm(click.sent);
+        assert_eq!(click.noop_suspicion(), None);
+        let record = click.sent.record;
+        assert_eq!(record.evidence[0].kind, EvidenceKind::AccessibilityReadback);
+        let result = record.public_result().unwrap();
+        assert_eq!(result.effect, ActionEffect::Confirmed);
+        assert!(result.escalation.is_none());
+        let evidence = result.evidence.unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(
+            evidence[0].kind,
+            cua_driver_contract::ActionEvidenceKind::ValueReadback
+        );
+    }
 }
 
 /// #6082: only a press or show-menu on a control that owns its menu waits.
@@ -306,22 +336,36 @@ fn a_gate_covers_the_pointer_only_when_read_at_once_unchanged_and_visible() {
 
 #[test]
 fn a_hit_test_press_says_what_it_acted_on() {
-    let quiet = Changes::no_change();
-    let press = |outcome, focus| hit_test_press(outcome, focus, &quiet);
-    let pressed = press(HitTestPress::Acted, false);
-    assert_eq!(pressed.action.as_deref(), Some("AXPress"));
-    assert_eq!(pressed.record.effect, ActionEffect::Unverifiable);
-    let focused = press(HitTestPress::Acted, true);
-    assert_eq!(focused.action.as_deref(), Some("AXFocused"));
+    let press = hit_test_press(false, None);
+    assert_eq!(press.action.as_deref(), Some("AXPress"));
+    assert_eq!(press.record.effect, ActionEffect::Unverifiable);
+    let witnessed = press::Change::Sibling.confirm(press);
+    assert_eq!(witnessed.record.effect, ActionEffect::Confirmed);
+    assert_eq!(
+        witnessed.record.evidence[0].kind,
+        EvidenceKind::AccessibilityReadback
+    );
+    assert_eq!(
+        hit_test_press(true, None).action.as_deref(),
+        Some("AXFocused")
+    );
 
-    let popup = HitTestPress::WebPopupItem {
-        role: "AXMenuItem".to_owned(),
-        unchanged: true,
-    };
-    let popup = press(popup, false);
+    let popup = Clicked {
+        page: PageChange::Unchanged,
+        ..Clicked::from(hit_test_press(false, Some("AXMenuItem")))
+    }
+    .finish();
+    assert!(popup
+        .record
+        .detail
+        .as_deref()
+        .unwrap()
+        .contains("AXMenuItem"));
     assert_eq!(popup.record.effect, ActionEffect::SuspectedNoop);
-    let foreground = Some(EscalationKind::RetryWithForegroundDelivery);
-    assert_eq!(escalation(&popup), foreground);
+    assert_eq!(
+        escalation(&popup),
+        Some(EscalationKind::RetryWithForegroundDelivery)
+    );
 }
 
 #[test]
@@ -443,6 +487,195 @@ fn click_defers_window_cache_invalidation_only_for_background_window_pixels() {
                     "desktop={desktop} has_element={has_element} foreground={foreground}"
                 );
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn foreground_pixel_click_admitted_while_prewarm_blocked_past_patience() {
+    use crate::{
+        capture::{not_a_panel, KnownSize},
+        event_cache::Bounded,
+        windows::{fixture, TestPanelServiceGate},
+    };
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    const PID: i32 = 42;
+    const WID: u32 = 77;
+    const SERVICE_PID: i32 = 900;
+    let desc = fixture(WID, PID, 0, [100.0, 200.0, 600.0, 400.0]);
+
+    let run_click = |panel_gate: Arc<TestPanelServiceGate>,
+                     desc: crate::windows::WindowDescription,
+                     allow_fg_fetch: bool| async move {
+        let fg_fetches = Arc::new(AtomicUsize::new(0));
+        let fg_fetches_resolve = Arc::clone(&fg_fetches);
+        let mut snapshot = ActionWindowSnapshot::default();
+        let mut steps = Steps::start("click", (PID as u32, Some(u64::from(WID))), true);
+        let resolve = async move {
+            let desc_clone = desc.clone();
+            let resolved = spawn_blocking(move || {
+                px_frame::resolve_with(
+                    Some(PID),
+                    WID,
+                    || Bounded::Ready(Some(desc_clone)),
+                    |window| {
+                        let fg_fetches_call = Arc::clone(&fg_fetches_resolve);
+                        match panel_gate.is_open_save_panel(window, SERVICE_PID, None, move |_| {
+                            if allow_fg_fetch {
+                                fg_fetches_call.fetch_add(1, Ordering::SeqCst);
+                                Some(Vec::new())
+                            } else {
+                                panic!(
+                                    "same-fence caller within patience must coalesce onto prewarm"
+                                )
+                            }
+                        }) {
+                            Bounded::Ready(is_panel) => match not_a_panel(is_panel) {
+                                Ok(()) => Bounded::Ready(Ok(KnownSize {
+                                    pixels: (1200, 800),
+                                    scale: 2.0,
+                                    source: "computed",
+                                })),
+                                Err(unknown) => Bounded::Ready(Err(unknown)),
+                            },
+                            Bounded::TimedOut => Bounded::TimedOut,
+                        }
+                    },
+                    |_| panic!("must not capture when panel check admits the window"),
+                )
+            })
+            .await
+            .expect("worker thread must not panic");
+            match resolved {
+                Bounded::Ready(res) => res,
+                Bounded::TimedOut => Err(gate::windowserver_timeout_refusal(PID, WID)),
+            }
+        };
+        let started = Instant::now();
+        let aim = admit_foreground_window_pixel_with(
+            WID,
+            resolve,
+            |frame| Ok(frame.to_screen(60.0, 80.0)),
+            &mut snapshot,
+            &mut steps,
+        )
+        .await
+        .expect("foreground pixel click must not fail fast behind a blocked prewarm");
+        assert_eq!(aim, Aim::in_window(WID, (130.0, 240.0), (30.0, 40.0)));
+        assert!(snapshot.cached_window_description(WID).is_some());
+        assert_eq!(steps.stop_reason(), None);
+        assert!(
+            started.elapsed() < gate::HARD_DEADLINE,
+            "click took {:?}, expected < HARD_DEADLINE ({:?})",
+            started.elapsed(),
+            gate::HARD_DEADLINE
+        );
+        fg_fetches.load(Ordering::SeqCst)
+    };
+
+    let start_blocked_prewarm = |release: Option<mpsc::Receiver<()>>, hold: Duration| {
+        let panel_gate = Arc::new(TestPanelServiceGate::new());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
+        assert!(panel_gate.try_start_prewarm(SERVICE_PID, move |_| {
+            let _ = entered_tx.send(());
+            if let Some(release_rx) = release {
+                let _ = release_rx.recv_timeout(hold);
+            } else {
+                std::thread::sleep(hold);
+            }
+            finished_bg.store(true, Ordering::Release);
+            Some(Vec::new())
+        }));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("prewarm must enter");
+        (panel_gate, finished)
+    };
+
+    // 1. Same-fence click arriving within the 1 s prewarm coalescing window
+    //    waits past 1 s through the 1.5 s prewarm and succeeds within HARD_DEADLINE.
+    let (joined_gate, _) = start_blocked_prewarm(None, Duration::from_millis(1_500));
+    // 2. Same-fence click arriving after 1.1 s (past the 1 s patience while the
+    //    prewarm is still blocked) spawns its own foreground probe and finishes
+    //    before the blocked prewarm is released.
+    let (past_patience_release_tx, past_patience_release_rx) = mpsc::channel();
+    let (past_patience_gate, past_patience_finished) =
+        start_blocked_prewarm(Some(past_patience_release_rx), Duration::from_secs(5));
+    // 3. Newer-fence click (after cache invalidation) starts its own foreground
+    //    probe immediately while the 1.5 s prewarm is still blocked.
+    let (newer_fence_gate, _) = start_blocked_prewarm(None, Duration::from_millis(1_500));
+    newer_fence_gate.invalidate();
+
+    let past_patience_task = async {
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let t0 = Instant::now();
+        let fetches = run_click(Arc::clone(&past_patience_gate), desc.clone(), true).await;
+        assert_eq!(
+            fetches, 1,
+            "past-patience click must run its own foreground probe instead of joining the stalled prewarm"
+        );
+        assert!(
+            !past_patience_finished.load(Ordering::Acquire),
+            "past-patience click must complete before the blocked prewarm unblocks"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "past-patience click took {:?}, expected prompt foreground completion while prewarm stayed blocked",
+            t0.elapsed()
+        );
+        let _ = past_patience_release_tx.send(());
+    };
+    let newer_fence_task = async {
+        let t0 = Instant::now();
+        let fetches = run_click(Arc::clone(&newer_fence_gate), desc.clone(), true).await;
+        assert_eq!(
+            fetches, 1,
+            "newer-fence click must run its own foreground probe"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "newer-fence click should not wait for the blocked 1.5 s prewarm"
+        );
+    };
+    let (joined_fetches, (), ()) = tokio::join!(
+        run_click(Arc::clone(&joined_gate), desc.clone(), false),
+        past_patience_task,
+        newer_fence_task,
+    );
+    assert_eq!(joined_fetches, 0);
+
+    // Sub-second panel timeout refusal records `hard_timeout_panel` on Steps.
+    let mut snapshot = ActionWindowSnapshot::default();
+    let mut steps = Steps::start("click", (PID as u32, Some(u64::from(WID))), true);
+    let refused = admit_foreground_window_pixel_with(
+        WID,
+        async {
+            Err(gate::px_frame_timeout_refusal(
+                PID,
+                WID,
+                gate::Stalled::PanelService,
+            ))
+        },
+        |frame| Ok(frame.to_screen(10.0, 10.0)),
+        &mut snapshot,
+        &mut steps,
+    )
+    .await
+    .expect_err("must propagate panel timeout refusal");
+    assert_eq!(gate::refusal_stop(&refused), "hard_timeout_panel");
+    assert_eq!(steps.stop_reason(), Some("hard_timeout_panel"));
+
+    for panel_gate in [joined_gate, past_patience_gate, newer_fence_gate] {
+        let limit = Instant::now() + Duration::from_secs(3);
+        while panel_gate.has_active_flight() {
+            assert!(Instant::now() < limit, "prewarm thread did not exit");
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 }

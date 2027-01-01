@@ -1,5 +1,153 @@
 # Changelog
 
+## [0.28.21](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.20...cua-spacesd-v0.28.21) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-relay:** add Retry-After on 429 and sanitize 401/500 error responses ([#11857](https://github.com/trycua/cua/issues/11857)) ([48079fc](https://github.com/trycua/cua/commit/48079fcf5a2048b1eb57430081a7d067ed6741de))
+* **cua-spacesd:** apply a new directory's mode to that directory only ([#11844](https://github.com/trycua/cua/issues/11844)) ([4c717cb](https://github.com/trycua/cua/commit/4c717cb31a9d24ee1f15dbd3ebdc3257f4496566))
+
+## [0.28.20](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.19...cua-spacesd-v0.28.20) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** create new files where there are no hard links ([#11829](https://github.com/trycua/cua/issues/11829)) ([e40c9eb](https://github.com/trycua/cua/commit/e40c9ebb232c8811aeba9683c5b5702e261aba5d))
+
+## [0.28.19](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.18...cua-spacesd-v0.28.19) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-spacesd-server:** find volume mounts whose path the kernel escapes ([#11760](https://github.com/trycua/cua/issues/11760)) ([dce86ec](https://github.com/trycua/cua/commit/dce86ec31c882e0e4b6ab5d9d7cf62bed225a56d))
+* **cua-spacesd:** do not panic when started within a minute of boot ([#11781](https://github.com/trycua/cua/issues/11781)) ([a19dd0a](https://github.com/trycua/cua/commit/a19dd0a3032caafc422ff37df2bf529369843426))
+
+## [0.28.18](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.17...cua-spacesd-v0.28.18) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-relay:** use JSON-aware assertion in forget_account test ([#11719](https://github.com/trycua/cua/issues/11719)) ([7b15444](https://github.com/trycua/cua/commit/7b154442c6de0010f0cec01abd57b87276d2a4f5))
+* **cua-spacesd-server:** preserve sub-second precision for pre-epoch timestamps ([#11711](https://github.com/trycua/cua/issues/11711)) ([9e8e2be](https://github.com/trycua/cua/commit/9e8e2be4868ec1015f921d9471f18d5dea18d94a))
+* **cua-spacesd-session:** saturate frame_samples instead of silently truncating to u16 ([#11717](https://github.com/trycua/cua/issues/11717)) ([6b38294](https://github.com/trycua/cua/commit/6b3829429f0b0b2bfb9987a338418e3d7a87b46c))
+
+## [0.28.17](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.16...cua-spacesd-v0.28.17) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-spacesd-session:** prevent integer overflow in rate controller arithmetic ([#11703](https://github.com/trycua/cua/issues/11703)) ([54e2972](https://github.com/trycua/cua/commit/54e29726f2885d3e84c1f43aa0bdb994699305c4))
+* **cua-spacesd-supervise:** prevent poll timeout overflow on large durations ([#11695](https://github.com/trycua/cua/issues/11695)) ([ffa4a5c](https://github.com/trycua/cua/commit/ffa4a5cc3de66b2756dd8604f49e382ae0e69d84))
+
+## [0.28.16](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.15...cua-spacesd-v0.28.16) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua:** bound the queues of viewer input, media control and replica links ([#11655](https://github.com/trycua/cua/issues/11655)) ([2f7ef8e](https://github.com/trycua/cua/commit/2f7ef8e493abb6dac966bde9787057f8db03cc6e))
+
+
+### Performance Improvements
+
+* **cua-relay:** use VecDeque for the meter event buffer ([#11675](https://github.com/trycua/cua/issues/11675)) ([05627fb](https://github.com/trycua/cua/commit/05627fb9d3601415a41c216873cba01e323c9d92))
+* **cua-spacesd:** list folders of over 1,000 entries 2 to 6 times faster ([#11646](https://github.com/trycua/cua/issues/11646)) ([daf1736](https://github.com/trycua/cua/commit/daf1736c4cf1e34935b1e5dc2a4970881250105a))
+
+## [0.28.15](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.14...cua-spacesd-v0.28.15) (2026-12-31)
+
+
+### Performance Improvements
+
+* **cua-spacesd,cua-compat:** find form upload boundaries 20 times faster ([#11624](https://github.com/trycua/cua/issues/11624)) ([ac45880](https://github.com/trycua/cua/commit/ac4588081a39e3f166f68bd22f3b6980181c40a7))
+
+## [0.28.14](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.13...cua-spacesd-v0.28.14) (2026-12-31)
+
+
+### Performance Improvements
+
+* **cua-spacesd:** encode Space screenshots 3 to 7 times faster ([#11621](https://github.com/trycua/cua/issues/11621)) ([68437ab](https://github.com/trycua/cua/commit/68437ab543327afe1d1b53ca4ef67c7d8cf3d9ed))
+
+## [0.28.13](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.12...cua-spacesd-v0.28.13) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua:** keep quotes and words with spaces in commands for Windows guests ([#11604](https://github.com/trycua/cua/issues/11604)) ([9d0cf69](https://github.com/trycua/cua/commit/9d0cf6987d98ddb5c54bfba37e906d2df6ecb5e9)), closes [#11557](https://github.com/trycua/cua/issues/11557) [#11560](https://github.com/trycua/cua/issues/11560)
+
+## [0.28.12](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.11...cua-spacesd-v0.28.12) (2026-12-31)
+
+
+### Performance Improvements
+
+* **cua-driver:** encode large PNG screenshots on several threads ([#11583](https://github.com/trycua/cua/issues/11583)) ([f5b8920](https://github.com/trycua/cua/commit/f5b8920de3e35b7ab8b2842cece3d00bad3eb410))
+
+## [0.28.11](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.10...cua-spacesd-v0.28.11) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-relay:** do not refuse a new share from a cached refusal ([#11551](https://github.com/trycua/cua/issues/11551)) ([836cd8f](https://github.com/trycua/cua/commit/836cd8f20c05a50e6d7445f3458d37a57e6405cb))
+
+## [0.28.10](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.9...cua-spacesd-v0.28.10) (2026-12-30)
+
+
+### Bug Fixes
+
+* **spacesd-session:** keep the running capture live until its replacement starts ([#11532](https://github.com/trycua/cua/issues/11532)) ([cc1ffca](https://github.com/trycua/cua/commit/cc1ffca18555673beadd363b0fbb454544c68a6a))
+
+## [0.28.9](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.8...cua-spacesd-v0.28.9) (2026-12-30)
+
+
+### Bug Fixes
+
+* **spacesd:** keep the daemon's secrets out of the programs it starts ([#11520](https://github.com/trycua/cua/issues/11520)) ([9cd018c](https://github.com/trycua/cua/commit/9cd018cdfa5ded4d08bbed37b67cf568b77a46fc))
+
+## [0.28.8](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.7...cua-spacesd-v0.28.8) (2026-12-30)
+
+
+### Bug Fixes
+
+* **relay:** bound idle connections, pool reads and team machine metadata ([#11508](https://github.com/trycua/cua/issues/11508)) ([7a78d58](https://github.com/trycua/cua/commit/7a78d58ccbb74d025cca17c41434cdb598eb5104))
+
+## [0.28.7](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.6...cua-spacesd-v0.28.7) (2026-12-30)
+
+
+### Bug Fixes
+
+* **spacesd-session:** end revoked control at once and keep video decodable ([#11498](https://github.com/trycua/cua/issues/11498)) ([478fe6b](https://github.com/trycua/cua/commit/478fe6bd117db61cb93f7c108315c2920345e67f))
+
+## [0.28.6](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.5...cua-spacesd-v0.28.6) (2026-12-30)
+
+
+### Bug Fixes
+
+* **spacesd:** bound process scrollback and the phone log, keep state out of shared temp ([#11494](https://github.com/trycua/cua/issues/11494)) ([9f80b56](https://github.com/trycua/cua/commit/9f80b56b04994518299b38dd099fcb8e011dcd07))
+
+## [0.28.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.4...cua-spacesd-v0.28.5) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-relay:** close gaps in team removal, device approval and account erasure ([#11481](https://github.com/trycua/cua/issues/11481)) ([8dc122e](https://github.com/trycua/cua/commit/8dc122e73a71c7b52159ffa723b763f74443aa78))
+* **spacesd-server:** keep process starts off the workers and close three access gaps ([#11491](https://github.com/trycua/cua/issues/11491)) ([df7e742](https://github.com/trycua/cua/commit/df7e742ad1e9110cfe0e176da13aa8c9af76c724))
+* **spacesd:** harden keychain, browser and file teleport imports ([#11489](https://github.com/trycua/cua/issues/11489)) ([a8ef0ba](https://github.com/trycua/cua/commit/a8ef0baa04fd7514306323fb70ef22111d426c7d))
+
+## [0.28.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.3...cua-spacesd-v0.28.4) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-relay:** hold tickets to their account's access next to a sign-in ([#11474](https://github.com/trycua/cua/issues/11474)) ([860fce9](https://github.com/trycua/cua/commit/860fce94c40a18c0ed62771fa627201426be6718))
+
+## [0.28.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.2...cua-spacesd-v0.28.3) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-spacesd-server:** web pages no longer act as a tailnet host's visitor ([#11431](https://github.com/trycua/cua/issues/11431)) ([728becb](https://github.com/trycua/cua/commit/728becbae8d947f174b67b9055ab0b7ecee9581c))
+* **cua-spacesd:** close SOCKS address, relay host and pool snapshot gaps ([#11425](https://github.com/trycua/cua/issues/11425)) ([b75ec97](https://github.com/trycua/cua/commit/b75ec97ad3b9eb52a1a79de30d1c9762ab1d8745))
+* **teleport:** only let a bundle write its own app's session files ([#11418](https://github.com/trycua/cua/issues/11418)) ([a91c8e4](https://github.com/trycua/cua/commit/a91c8e41929af303ab6006a82df51f70a5f3ea31))
+
 ## [0.28.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.1...cua-spacesd-v0.28.2) (2026-12-30)
 
 

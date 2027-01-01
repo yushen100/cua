@@ -169,6 +169,7 @@ test("hostile agent output is read in linear time", () => {
     "path starts": ["/a-".repeat(50_000)],
     "url punctuation": ["https://x" + ".".repeat(100_000) + "x"],
     "no overlap": ["a".repeat(100_000) + "b", "a".repeat(100_000) + "c"],
+    "near overlaps": [("a".repeat(127) + "b").repeat(800), "a".repeat(100_000) + "c"],
   }
   for (const [name, tails] of Object.entries(inputs)) {
     const adapter = new TranscriptAdapter()
@@ -177,6 +178,32 @@ test("hostile agent output is read in linear time", () => {
     const ms = performance.now() - start
     assert.ok(ms < 1000, `${name} blocked the event loop for ${Math.round(ms)} ms`)
   }
+})
+
+test("a scrolled window keeps its longest overlap, whatever its length", () => {
+  const prose = Array.from({ length: 60 }, (_, i) => `step ${i} of the run\n`).join("")
+  const cases = {
+    "short overlap": [prose, "un\n", "next\n"],
+    "long overlap": [prose, prose.slice(-700), "next\n"],
+    "the whole window": [prose, prose.slice(-300), ""],
+    "one repeated line": [`start\n${"=".repeat(80)}\n`.repeat(40), `${"=".repeat(80)}\n`, "next\n"],
+    "one repeated character": ["x" + "a".repeat(5_000), "a".repeat(5_000), "b"],
+    "a repeated start that is not the overlap": [`${"-".repeat(200)}\n`.repeat(30) + "end\n", `${"-".repeat(200)}\nend\n`, "next\n"],
+  }
+  for (const [name, [before, overlap, added]] of Object.entries(cases)) {
+    const adapter = new TranscriptAdapter()
+    adapter.ingest(before)
+    const events = adapter.ingest(overlap + added)
+    assert.deepEqual(events.map((e) => e.text), added === "" ? [] : [added.trim()], name)
+  }
+})
+
+test("approval detection reads any line ending, up to the first line", () => {
+  assert.deepEqual(detectApproval("1) allow\r\n2) deny\r\nChoose:\r\n\r\n"), { prompt: "Choose:", options: ["allow", "deny"] })
+  assert.deepEqual(detectApproval("\n1) allow\n2) deny\n> "), { prompt: ">", options: ["allow", "deny"] })
+  assert.equal(detectApproval("1) allow\n\n2) deny\nChoose:"), null)
+  assert.equal(detectApproval("\nChoose:"), null)
+  assert.equal(detectApproval(" \r\n\n"), null)
 })
 
 test("a poll without output is not lost output", () => {
@@ -323,6 +350,19 @@ test("a thread's events stop when the run settles, with a state event per change
   assert.deepEqual(states, ["running", "idle"])
   assert.ok(events.some((e) => e.kind === "file" && e.path === "/root/out/a.md"))
   assert.deepEqual(events.filter((e) => e.kind === "text").map((e) => e.text), ["working", "wrote /root/out/a.md", "done"])
+})
+
+test("events not read before a watch ended come with the next one", async () => {
+  const space = scriptedSpace(["awaiting_input"], ["wrote /root/out/a.md, see https://x.dev/a\nDeploy? [y/N]"])
+  const thread = new Thread({ runId: "run-1", agent: "claude-code", space, spaces: scriptedSpaces(space), isolation: "space", deleteOnClose: false })
+  const seen = []
+  for await (const e of thread.events({ intervalMs: 1 })) {
+    seen.push(e)
+    break
+  }
+  for await (const e of thread.events({ intervalMs: 1 })) seen.push(e)
+  assert.deepEqual(seen.map((e) => e.kind), ["text", "link", "file", "approval_request", "state"])
+  assert.deepEqual(seen.map((e) => e.seq), [0, 1, 2, 3, 4])
 })
 
 test("event numbers grow over a whole thread, state events included", async () => {
@@ -740,6 +780,22 @@ test("a logged or serialized MCP client does not show the bearer", async () => {
     const shown = inspect(s, { depth: 9 }) + JSON.stringify(s)
     assert.doesNotMatch(shown, /daemon-token|sess-1/)
   })
+})
+
+test("a failed MCP request does not put a credential in its error", async () => {
+  const message = { jsonrpc: "2.0", id: 1, method: "initialize" }
+  // fetch quotes the header it refuses (a token pasted with a line break), and a URL with a password.
+  for (const options of [
+    { url: "http://127.0.0.1:9", token: "secret-1\nsecret-2\n" },
+    { url: "https://user:secret-1@secret-2@127.0.0.1:9" },
+  ]) {
+    await assert.rejects(new McpHttpTransport(options).send(message), (e) => {
+      assert.ok(e instanceof TransportError)
+      assert.match(e.message, /initialize: the daemon at https?:.*127\.0\.0\.1:9\/mcp did not answer/)
+      assert.doesNotMatch(inspect(e, { depth: 9 }), /secret-/)
+      return true
+    })
+  }
 })
 
 test("closing an MCP client gives up on a daemon that does not answer", async (t) => {

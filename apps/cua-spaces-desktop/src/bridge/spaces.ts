@@ -10,9 +10,9 @@ import type { AppCreateSpaceArgs, AppSpace, AppWizardEnv, SpaceCreateProgress } 
 import { AppModel } from "../model/app-model";
 import { RUNTIME_FIX_ACTIONS, type RuntimeFix, type RuntimeFixAction } from "../model/windows-runtime";
 import { createExtras, createExtrasOf, createNetworks, kindOf, osOf, runtimeOf } from "../model/backend";
-import { isCancelled } from "../model/errors";
+import { isCancelled, words } from "../model/errors";
 import { cuaHome } from "../model/daemon";
-import { homeGrantsOf, writeHomeGrants } from "../model/home-grants";
+import { forgetHomeGrants, homeGrantsOf, writeHomeGrants } from "../model/home-grants";
 import { bool, string } from "./args";
 import type { BridgeContext } from "./context";
 import { Failure, type BridgeArgs, type Handlers } from "./host";
@@ -181,6 +181,13 @@ export function spacesMethods(ctx: BridgeContext): Handlers {
         createNetworks.delete(pendingId);
         createExtras.delete(pendingId);
       }
+      // A new agent home may have the name, so the id, of a deleted one: what the person approved for that one is not for this one.
+      // Before the page hears of it and starts an agent there; when it can't be dropped, no agent starts.
+      if (extras.labels?.["cua.home"] === "1") {
+        await forgetHomeGrants(cuaHome(ctx.env), id).catch((error: unknown) => {
+          throw Failure.failed(`The Space was made, but what an earlier one with its name was allowed could not be cleared: ${words(error)}`);
+        });
+      }
       const made = model.spaces.find((s) => s.id === id);
       // A create the first run started: "<Space> is ready", window or not.
       if (args.notifyWhenReady === true) {
@@ -195,9 +202,13 @@ export function spacesMethods(ctx: BridgeContext): Handlers {
       model.setPower(s, bool(args, "on"));
       return spacesState(model);
     },
-    "spaces.delete": (args) => {
-      const s = space(args);
-      model.delete(s, args.removeOnly === true);
+    // `{id, removeOnly?, wait?}`: answers the list at once, the row Deleting. With `wait` it answers when
+    // the delete ended, and a failure is the answer: the page has no banner to read it from.
+    "spaces.delete": async (args) => {
+      const gone = model.delete(space(args), args.removeOnly === true);
+      if (args.wait === true) await gone;
+      // Not waited for: the model restored the row and logged why.
+      else gone.catch(() => {});
       return spacesState(model);
     },
     // `{ids}`: each row shows Deleting until its own result; `{results}` once all are done.

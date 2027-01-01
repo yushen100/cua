@@ -16,7 +16,11 @@
 //!   An append names the head it extends (`from`); a retry of entries
 //!   already stored is answered with the head (appends are idempotent).
 //!   The log never holds two terminal entries for one job. A snapshot
-//!   (`PUT /v1/pool/snapshot`) truncates it. Entries are hash-chained.
+//!   (`PUT /v1/pool/snapshot`) truncates it. Entries are hash-chained. A
+//!   read answers with a page (at most [`LOG_PAGE_MAX_BYTES`], but always an
+//!   entry if there is one) and the head: a reader asks again after its last
+//!   entry until it is there. Pages and snapshots being read are counted per
+//!   account and across the relay, like the mailbox's bytes.
 //! - **Mailbox.** Clients' requests to the holder (`POST /v1/pool/rpc`)
 //!   and its answers, in memory: a request waits for the holder's answer
 //!   or times out. Their bytes are counted per account and across the relay
@@ -90,8 +94,8 @@ use crate::storage::{store, Refusal, Storage};
 /// it (CUA-4413).
 type AccountRef = Arc<tokio::sync::Mutex<Account>>;
 
-/// Runs `f` (file I/O) on the blocking pool with the account still locked
-/// and hands the lock back.
+/// Runs `f` (file I/O, or writing out a large answer) on the blocking pool
+/// with the account still locked and hands the lock back.
 async fn on_disk<T: Send + 'static>(
     mut a: tokio::sync::OwnedMutexGuard<Account>,
     f: impl FnOnce(&mut Account) -> T + Send + 'static,
@@ -118,6 +122,8 @@ const LOG_MAX_ENTRIES: usize = 200_000;
 /// Bytes of log kept between snapshots (on disk, and about as much in
 /// memory) before an append is refused with `snapshot_needed`.
 pub const LOG_MAX_BYTES: u64 = 128 << 20;
+/// Most bytes of log one read answers with (a larger entry goes alone).
+const LOG_PAGE_MAX_BYTES: u64 = 16 << 20;
 /// Largest append, request and answer bodies: one submit of the most jobs
 /// a submit takes (100 000), sealed, fits.
 const BODY_LIMIT: usize = 64 << 20;
@@ -142,6 +148,15 @@ const MAILBOX_RELAY_BYTES: usize = 512 << 20;
 const _: () = assert!(
     MAILBOX_ACCOUNT_BYTES > BODY_LIMIT + SMALL_BODY_LIMIT
         && MAILBOX_RELAY_BYTES >= MAILBOX_ACCOUNT_BYTES
+);
+/// Bytes of log pages and snapshots one account may have on their way to
+/// slow readers (room for the largest snapshot, and another beside it), and
+/// every account together.
+const READS_ACCOUNT_BYTES: usize = 128 << 20;
+const READS_RELAY_BYTES: usize = 512 << 20;
+const _: () = assert!(
+    READS_ACCOUNT_BYTES > SNAPSHOT_BODY_LIMIT + SMALL_BODY_LIMIT
+        && READS_RELAY_BYTES >= READS_ACCOUNT_BYTES
 );
 /// Most requests one take answers with, and most bytes (a larger request
 /// goes alone).
@@ -298,7 +313,7 @@ impl Drop for Charge {
     }
 }
 
-/// Which limit a mailbox message did not fit.
+/// Which limit a mailbox message or a read did not fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Full {
     Account,
@@ -711,6 +726,8 @@ struct Account {
     /// or is due): rewritten at the next append.
     rewrite_due: bool,
     mailbox: Arc<Mailbox>,
+    /// Log pages and snapshots on their way to readers.
+    reads: Budgets,
     keys: KeysFile,
 }
 
@@ -731,12 +748,37 @@ fn truncate(path: &Path, len: u64) -> std::io::Result<()> {
     f.sync_all()
 }
 
+/// A snapshot written but not yet the pool's: `lease.json` says which one is.
+fn staged_snapshot(dir: &Path, seq: u64) -> PathBuf {
+    dir.join(format!("snapshot-{seq}.bin"))
+}
+
+/// Makes the staged snapshot of `seq`, the one `lease.json` names, the pool's
+/// `snapshot.bin`, and removes any other: its lease was never saved.
+fn settle_snapshot(dir: &Path, seq: u64) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let staged = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("snapshot-")?.strip_suffix(".bin"))
+            .and_then(|n| n.parse::<u64>().ok());
+        match staged {
+            Some(n) if n == seq => std::fs::rename(entry.path(), dir.join("snapshot.bin"))?,
+            Some(_) => std::fs::remove_file(entry.path())?,
+            None => {}
+        }
+    }
+    Ok(())
+}
+
 impl Account {
     fn open(
         dir: Option<PathBuf>,
         ttl: Duration,
         storage: Arc<Storage>,
         mailbox: Arc<Mailbox>,
+        reads: Budgets,
     ) -> std::io::Result<Self> {
         let mut a = Self {
             dir,
@@ -759,6 +801,7 @@ impl Account {
             terminal_file_bytes: 0,
             rewrite_due: false,
             mailbox,
+            reads,
             keys: KeysFile::default(),
         };
         let Some(dir) = a.dir.clone() else {
@@ -835,6 +878,7 @@ impl Account {
             }
             a.log_file_bytes = good;
         }
+        settle_snapshot(&dir, a.lease.snapshot_seq)?;
         a.snapshot = if_present(std::fs::read(dir.join("snapshot.bin")))?;
         if let Some(raw) = if_present(std::fs::read(dir.join("keys.json")))? {
             a.keys = serde_json::from_slice(&raw)
@@ -1071,6 +1115,8 @@ pub struct PoolState {
     /// Every account's mailbox bytes: requests, and answers.
     request_bytes: Arc<Budget>,
     answer_bytes: Arc<Budget>,
+    /// Every account's log pages and snapshots being read.
+    read_bytes: Arc<Budget>,
 }
 
 impl PoolState {
@@ -1093,6 +1139,7 @@ impl PoolState {
             notify: Mutex::default(),
             request_bytes: Budget::new(MAILBOX_RELAY_BYTES),
             answer_bytes: Budget::new(MAILBOX_RELAY_BYTES),
+            read_bytes: Budget::new(READS_RELAY_BYTES),
         })
     }
 
@@ -1124,8 +1171,12 @@ impl PoolState {
             });
             let storage = self.storage.clone();
             let mailbox = self.mailbox();
+            let reads = Budgets {
+                account: Budget::new(READS_ACCOUNT_BYTES),
+                relay: self.read_bytes.clone(),
+            };
             crate::erasure::spawn_blocking(move || {
-                Account::open(dir, TTL_DEFAULT, storage, mailbox)
+                Account::open(dir, TTL_DEFAULT, storage, mailbox, reads)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -1286,11 +1337,18 @@ fn enrolled_devices(relay: &Relay, account: &str) -> HashMap<String, (String, St
 }
 
 async fn pool_of(relay: &Relay, who: &Identity) -> Result<AccountRef, Response> {
-    relay
-        .pool
-        .account(&who.account)
-        .await
-        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "storage", e))
+    relay.pool.account(&who.account).await.map_err(|e| {
+        tracing::error!(
+            account = %crate::ident::tag(&who.account),
+            error = %e,
+            "pool open storage error"
+        );
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage",
+            "internal server error",
+        )
+    })
 }
 
 fn ttl_of(ms: Option<u64>) -> Duration {
@@ -1434,7 +1492,16 @@ async fn lease(
         if let Err(e) = a.save_lease() {
             a.lease.epoch -= 1;
             a.lease.holder = previous;
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "storage", e.to_string());
+            tracing::error!(
+                account = %crate::ident::tag(&account),
+                error = %e,
+                "pool lease storage error"
+            );
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage",
+                "internal server error",
+            );
         }
         a.expires = now + ttl;
         a.mailbox.holder_changed();
@@ -1459,7 +1526,14 @@ async fn lease(
         .into_response()
     })
     .await
-    .unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))
+    .unwrap_or_else(|e| {
+        tracing::error!(error = %e, "pool lease task failed");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal server error",
+        )
+    })
 }
 
 #[derive(Deserialize)]
@@ -1478,12 +1552,13 @@ async fn release(
     };
     let mut a = pool.lock().await;
     let mine = a.lease.holder.as_ref().is_some_and(|h| h.device == device);
-    if mine && a.lease.epoch == body.epoch {
+    let released = mine && a.lease.epoch == body.epoch;
+    if released {
         a.expires = Instant::now();
         a.contenders.remove(&device);
         a.mailbox.holder_changed();
     }
-    Json(json!({"released": mine})).into_response()
+    Json(json!({"released": released})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1507,7 +1582,14 @@ async fn append(
     let devices = enrolled_devices(&relay, &who.account);
     crate::erasure::spawn_blocking(move || append_now(&pool, &device, &devices, body))
         .await
-        .unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "pool append task failed");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "internal server error",
+            )
+        })
 }
 
 fn append_now(
@@ -1576,6 +1658,14 @@ fn append_now(
             format!("job key of {} bytes (at most {JOB_MAX})", e.job.len()),
         );
     }
+    // `terminal.txt` holds one key per line.
+    if body.entries.iter().any(|e| e.job.contains(['\n', '\r'])) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "job key with a line break",
+        );
+    }
     let members = a.members(devices);
     for e in &body.entries {
         if let Err(r) = a.key_gate(sealed_gen(&e.data), &members) {
@@ -1642,10 +1732,11 @@ fn append_now(
         }
     }
     if let Err(err) = a.append_files(&lines, &new) {
+        tracing::error!(error = %err, "pool append storage error");
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "storage",
-            format!("the append was not stored ({err}); retry"),
+            "the append was not stored; retry",
         );
     }
     for (e, size) in new.into_iter().zip(sizes) {
@@ -1669,6 +1760,46 @@ struct ReadQuery {
     limit: Option<usize>,
 }
 
+/// A page of the log, as a reader gets it.
+#[derive(Serialize)]
+struct LogPage<'a> {
+    entries: Vec<&'a Entry>,
+    head: u64,
+    epoch: u64,
+    snapshot_seq: u64,
+}
+
+/// The snapshot, as a reader gets it.
+#[derive(Serialize)]
+struct SnapshotView<'a> {
+    seq: u64,
+    hash: &'a str,
+    data: Option<Base64<'a>>,
+}
+
+/// Bytes written as base64 without a copy in between.
+struct Base64<'a>(&'a [u8]);
+
+impl Serialize for Base64<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use base64::{display::Base64Display, engine::general_purpose::STANDARD};
+        s.collect_str(&Base64Display::new(self.0, &STANDARD))
+    }
+}
+
+/// JSON made by [`Budgets::json`]; its bytes stay counted until the
+/// connection has taken them.
+fn counted(body: Result<Bytes, Full>) -> Response {
+    match body {
+        Ok(body) => {
+            let mut parts = JsonParts::default();
+            parts.push(body);
+            parts.response(StatusCode::OK)
+        }
+        Err(full) => full.into_response(),
+    }
+}
+
 async fn read_log(
     State(relay): State<Relay>,
     PoolCaller(who, _): PoolCaller,
@@ -1678,7 +1809,7 @@ async fn read_log(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let a = pool.lock().await;
+    let a = pool.lock_owned().await;
     if q.after < a.lease.snapshot_seq {
         return (
             StatusCode::GONE,
@@ -1690,14 +1821,31 @@ async fn read_log(
             .into_response();
     }
     let limit = q.limit.unwrap_or(5000).clamp(1, 20_000);
-    let first = a.lease.snapshot_seq + 1;
-    let skip = (q.after + 1).saturating_sub(first) as usize;
-    let entries: Vec<&Entry> = a.entries.iter().skip(skip).take(limit).collect();
-    Json(
-        json!({"entries": entries, "head": a.head, "epoch": a.lease.epoch,
-                "snapshot_seq": a.lease.snapshot_seq}),
-    )
-    .into_response()
+    let skip = (q.after - a.lease.snapshot_seq) as usize;
+    let (_, body) = on_disk(a, move |a| {
+        let mut bytes = 0u64;
+        let entries = a
+            .entries
+            .iter()
+            .zip(&a.sizes)
+            .skip(skip)
+            .take(limit)
+            .take_while(|(_, size)| {
+                let first = bytes == 0;
+                bytes += u64::from(**size);
+                first || bytes <= LOG_PAGE_MAX_BYTES
+            })
+            .map(|(e, _)| e)
+            .collect();
+        a.reads.json(&LogPage {
+            entries,
+            head: a.head,
+            epoch: a.lease.epoch,
+            snapshot_seq: a.lease.snapshot_seq,
+        })
+    })
+    .await;
+    counted(body)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1761,11 +1909,16 @@ async fn put_snapshot(
                 return refused(&r);
             }
             let written = a.record(crate::assertion::write_private(
-                &dir.join("snapshot.bin"),
+                &staged_snapshot(&dir, body.seq),
                 &bytes,
             ));
             if let Err(e) = written {
-                return error(StatusCode::INTERNAL_SERVER_ERROR, "storage", e.to_string());
+                tracing::error!(error = %e, "pool snapshot write storage error");
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "storage",
+                    "internal server error",
+                );
             }
         }
         let old = a.lease.clone();
@@ -1773,7 +1926,17 @@ async fn put_snapshot(
         a.lease.snapshot_hash = hash;
         if let Err(e) = a.save_lease() {
             a.lease = old;
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "storage", e.to_string());
+            tracing::error!(error = %e, "pool snapshot lease storage error");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage",
+                "internal server error",
+            );
+        }
+        if let Some(dir) = &a.dir {
+            // The snapshot is stored: what fails here is done at the next one,
+            // or when the pool is opened.
+            let _ = a.record(settle_snapshot(dir, body.seq));
         }
         a.snapshot = Some(bytes);
         a.entries.drain(..cut);
@@ -1785,22 +1948,30 @@ async fn put_snapshot(
         Json(json!({"snapshot_seq": a.lease.snapshot_seq})).into_response()
     })
     .await
-    .unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))
+    .unwrap_or_else(|e| {
+        tracing::error!(error = %e, "pool snapshot task failed");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal server error",
+        )
+    })
 }
 
 async fn read_snapshot(State(relay): State<Relay>, PoolCaller(who, _): PoolCaller) -> Response {
-    use base64::Engine as _;
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
     };
-    let a = pool.lock().await;
-    Json(json!({
-        "seq": a.lease.snapshot_seq,
-        "hash": a.lease.snapshot_hash,
-        "data": a.snapshot.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
-    }))
-    .into_response()
+    let (_, body) = on_disk(pool.lock_owned().await, |a| {
+        a.reads.json(&SnapshotView {
+            seq: a.lease.snapshot_seq,
+            hash: &a.lease.snapshot_hash,
+            data: a.snapshot.as_deref().map(Base64),
+        })
+    })
+    .await;
+    counted(body)
 }
 
 #[derive(Deserialize)]
@@ -2034,7 +2205,16 @@ async fn member(
                 Some(o) => a.keys.members.insert(device.clone(), o),
                 None => a.keys.members.remove(&device),
             };
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "storage", e.to_string());
+            tracing::error!(
+                account = %crate::ident::tag(&who.account),
+                error = %e,
+                "pool member key storage error"
+            );
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage",
+                "internal server error",
+            );
         }
         drop(a);
         relay.devices.audit(
@@ -2177,16 +2357,30 @@ async fn put_keys(
     (a, saved) = on_disk(a, |a| a.save_keys()).await;
     if let Err(e) = saved {
         a.keys = old;
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "storage", e.to_string());
+        tracing::error!(
+            account = %crate::ident::tag(&who.account),
+            error = %e,
+            "pool keyring storage error"
+        );
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage",
+            "internal server error",
+        );
     }
     if body.reset {
         let reset;
         (a, reset) = on_disk(a, |a| a.reset_log()).await;
         if let Err(e) = reset {
+            tracing::error!(
+                account = %crate::ident::tag(&who.account),
+                error = %e,
+                "pool log reset storage error"
+            );
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "storage",
-                format!("the keyring is stored but the old log was not dropped ({e}); retry"),
+                "the keyring is stored but the old log was not dropped; retry",
             );
         }
     }
@@ -2256,7 +2450,11 @@ mod mailbox_tests {
         let open = || {
             let mailbox = mailbox(1024, &Budget::new(1024));
             let dir = Some(dir.path().to_path_buf());
-            Account::open(dir, TTL_DEFAULT, Arc::default(), mailbox)
+            let reads = Budgets {
+                account: Budget::new(1024),
+                relay: Budget::new(1024),
+            };
+            Account::open(dir, TTL_DEFAULT, Arc::default(), mailbox, reads)
         };
         assert_eq!(open().unwrap().head, 8);
         for name in ["lease.json", "snapshot.bin", "terminal.txt", "log.jsonl"] {

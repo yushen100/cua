@@ -87,14 +87,52 @@ impl<S: SnapshotPayload> Observations<S> {
 }
 
 /// The process a call names, by pid or by the token of an element in it.
-fn target_pid<B: Os>(os: &B, args: &Value, call: &Call) -> Result<u32, ToolResult> {
-    let pid = if os.capabilities().token_names_pid {
-        os.snapshots().target_pid(args)? as u32
+fn named_pid<B: Os>(os: &B, args: &Value) -> Result<u32, ToolResult> {
+    if os.capabilities().token_names_pid {
+        Ok(os.snapshots().target_pid(args)? as u32)
     } else {
-        args.require_u32("pid")?
-    };
+        Ok(args.require_u32("pid")?)
+    }
+}
+
+/// [`named_pid`], once the call may send input to it.
+fn target_pid<B: Os>(os: &B, args: &Value, call: &Call) -> Result<u32, ToolResult> {
+    let pid = named_pid(os, args)?;
     os.admit_pid(pid, call.prompt)?;
     Ok(pid)
+}
+
+/// The modifier keys a call holds, each once and by the name every route of
+/// this OS knows. An unknown name is refused: a route that skips it would type
+/// the bare key or make a plain click.
+fn held_modifiers(
+    os: &OsCapabilities,
+    args: &Value,
+    field: &str,
+) -> Result<Vec<String>, ToolResult> {
+    let mut held = Vec::new();
+    for name in args.str_array(field)? {
+        let key = match name.trim().to_lowercase().as_str() {
+            "ctrl" | "control" => "ctrl",
+            "shift" => "shift",
+            "alt" | "option" | "opt" | "menu" | "mod1" => "alt",
+            "cmd" | "command" | "super" | "meta" | "win" | "windows" | "mod4" => os.command_key,
+            "fn" | "function" if os.fn_key => "fn",
+            _ => {
+                let or_fn = if os.fn_key { ", fn" } else { "" };
+                return Err(ToolResult::error(format!(
+                    "{field}: {name:?} is not a modifier key. Use ctrl, shift, alt, {}{or_fn}. \
+                     No input was sent.",
+                    os.command_key
+                ))
+                .with_structured(json!({"code": "invalid_arguments", "field": field})));
+            }
+        };
+        if !held.iter().any(|other| other == key) {
+            held.push(key.to_owned());
+        }
+    }
+    Ok(held)
 }
 
 impl<B: Os, T> Input<B, T> {
@@ -102,8 +140,8 @@ impl<B: Os, T> Input<B, T> {
         os: &B,
         args: &Value,
         name: &str,
-        call: Call,
-        parse: impl FnOnce(bool) -> Result<T, ToolResult>,
+        mut call: Call,
+        parse: impl FnOnce(bool, &mut Call) -> Result<T, ToolResult>,
     ) -> Result<Self, ToolResult> {
         let windows_alone = os.capabilities().windows_without_pid;
         let desktop = args.get("pid").is_none()
@@ -112,7 +150,7 @@ impl<B: Os, T> Input<B, T> {
             } else {
                 call.desktop_scope && args.get("window_id").is_none()
             };
-        let action = parse(desktop)?;
+        let action = parse(desktop, &mut call)?;
         let pid = if desktop || windows_alone && args.get("pid").is_none() {
             0
         } else {
@@ -170,13 +208,18 @@ impl<B: Os, T> Input<B, T> {
 
 impl<B: Os> Input<B, Key> {
     pub(crate) fn key(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
-        Self::keyboard(os, args, "press_key", call, |desktop| {
-            let (key, modifiers) = if desktop {
-                let input = parse_typed_projection::<PressKeyInput>("press_key", args)?;
-                (input.key, input.modifiers.unwrap_or_default())
+        Self::keyboard(os, args, "press_key", call, |desktop, call| {
+            let key = if desktop {
+                parse_typed_projection::<PressKeyInput>("press_key", args)?.key
             } else {
-                (args.require_str("key")?, args.str_array("modifiers"))
+                args.require_str("key")?
             };
+            let modifiers = held_modifiers(&os.capabilities(), args, "modifiers")?;
+            // With a point, the key follows a click there, which could land on
+            // any button of a prompt.
+            if args["x"].is_null() && args["y"].is_null() {
+                call.prompt = call.prompt.for_key(&key, &modifiers);
+            }
             Ok(Key {
                 key,
                 modifiers,
@@ -188,7 +231,7 @@ impl<B: Os> Input<B, Key> {
 
 impl<B: Os> Input<B, Text> {
     pub(crate) fn text(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
-        Self::keyboard(os, args, "type_text", call, |desktop| {
+        Self::keyboard(os, args, "type_text", call, |desktop, _| {
             let text = if desktop {
                 parse_typed_projection::<TypeTextInput>("type_text", args)?.text
             } else {
@@ -336,32 +379,16 @@ impl<B: Os> Input<B, Drag> {
         let steps = drag_steps(args);
         let duration_ms = args.u64_or("duration_ms", 500).min(10_000);
         let path_points = parse_drag_path(args)?;
-        let (pid, waypoints, button, modifiers) = if desktop {
+        let modifiers = held_modifiers(&os.capabilities(), args, "modifier")?;
+        let (pid, waypoints, button) = if desktop {
             if let Some(waypoints) = path_points {
-                if let Some(mods) = args.get("modifier").filter(|value| !value.is_null()) {
-                    let valid = mods
-                        .as_array()
-                        .is_some_and(|list| list.iter().all(Value::is_string));
-                    if !valid {
-                        return Err(invalid_pointer_arguments(
-                            "drag",
-                            "modifier must be an array of strings",
-                        ));
-                    }
-                }
-                (
-                    0,
-                    waypoints,
-                    mouse_button("drag", args)?,
-                    args.str_array("modifier"),
-                )
+                (0, waypoints, mouse_button("drag", args)?)
             } else {
                 let drag = parse_typed_projection::<DragInput>("drag", args)?;
                 (
                     0,
                     vec![(drag.from_x, drag.from_y), (drag.to_x, drag.to_y)],
                     drag.button.unwrap_or(ClickButton::Left).as_str().to_owned(),
-                    drag.modifier.unwrap_or_default(),
                 )
             }
         } else {
@@ -389,12 +416,7 @@ impl<B: Os> Input<B, Drag> {
                     vec![from, to]
                 }
             };
-            (
-                pid,
-                waypoints,
-                mouse_button("drag", args)?,
-                args.str_array("modifier"),
-            )
+            (pid, waypoints, mouse_button("drag", args)?)
         };
         let from = waypoints[0];
         let action = Drag {
@@ -611,7 +633,7 @@ async fn a_foreground_hover_needs_no_agent_cursor_where_the_os_moves_the_pointer
 }
 
 impl<B: Os> Input<B, Click> {
-    pub(crate) fn click(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
+    pub(crate) fn click(os: &B, args: &Value, mut call: Call) -> Result<Self, ToolResult> {
         let invalid = |msg: &str| {
             ToolResult::error(msg.to_owned()).with_structured(json!({"code":"invalid_arguments"}))
         };
@@ -645,7 +667,7 @@ impl<B: Os> Input<B, Click> {
                 count,
             )
         } else {
-            let pid = target_pid(os, args, &call)?;
+            let pid = named_pid(os, args)?;
             (pid, mouse_button("click", args)?, args.u64_or("count", 1))
         };
         let action = args.str_or("action", "press");
@@ -676,11 +698,15 @@ impl<B: Os> Input<B, Click> {
             hold,
             button,
             count: click_train(count),
-            modifiers: args.str_array("modifier"),
+            modifiers: held_modifiers(&os.capabilities(), args, "modifier")?,
             action,
             debug_image_out: args.opt_str("debug_image_out"),
             recorded: None,
         };
+        call.prompt = call.prompt.for_press(&click);
+        if !desktop {
+            os.admit_pid(pid, call.prompt)?;
+        }
         let input = Input::resolve(os, args, call, click, desktop, pid)?;
         require_point(args, "click", input.index().is_some())?;
         if input.index().is_some() && input.call.capture_id.is_some() {
@@ -689,6 +715,32 @@ impl<B: Os> Input<B, Click> {
             ));
         }
         Ok(input)
+    }
+}
+
+#[test]
+fn modifier_names_reach_each_os_as_the_ones_all_its_routes_know() {
+    let held = |os: &OsCapabilities, names: Value| {
+        held_modifiers(os, &json!({ "modifier": names }), "modifier").map_err(|refusal| {
+            let refusal = refusal.structured_content.unwrap();
+            assert_eq!(refusal["code"], "invalid_arguments");
+            assert_eq!(refusal["field"], "modifier");
+        })
+    };
+    for (os, command) in [
+        (OsCapabilities::MACOS, "cmd"),
+        (OsCapabilities::WINDOWS, "win"),
+        (OsCapabilities::LINUX, "super"),
+    ] {
+        for name in ["cmd", "Command", "super", "meta", "win", "windows"] {
+            assert_eq!(held(&os, json!([name])).unwrap(), [command], "{name}");
+        }
+        let names = json!(["Control", "ctrl", "option", "Alt", " shift "]);
+        assert_eq!(held(&os, names).unwrap(), ["ctrl", "alt", "shift"]);
+        for unknown in ["hyper", "cmdorctrl", "a", ""] {
+            assert!(held(&os, json!(["ctrl", unknown])).is_err(), "{unknown:?}");
+        }
+        assert_eq!(held(&os, json!(["fn"])).is_ok(), os.fn_key);
     }
 }
 

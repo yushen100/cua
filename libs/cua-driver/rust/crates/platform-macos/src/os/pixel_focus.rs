@@ -14,14 +14,15 @@ use crate::{
         bindings::{kAXErrorSuccess, set_bool_attr_true, AXUIElementRef},
         snapshot::RetainedElement,
     },
+    input::ax_actions::{wait_for_ax, watch_window},
     key_focus_guard::KEY_FOCUS,
 };
 use cua_driver_core::{
     background_input::BackgroundAction,
-    desktop_state::{spawn_blocking, DesktopMode},
+    desktop_state::{spawn_blocking, DesktopMode, Dispatch},
     os::{FocusClick, Refusal},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Focus the widget at a point, keeping its selection when it already has the focus. Only
 /// foreground delivery may fall back to a real click. `false`: it had the focus already, and nothing
@@ -34,7 +35,8 @@ pub(crate) async fn focus_by_pixel(
 ) -> Result<bool, Refusal> {
     let pid = click.pid as i32;
     let window_id = click.window_id.map(|id| id as u32);
-    let (x, y) = click.point;
+    let point = click.point;
+    let focused = |after| check_focus(pid, window_id, point, target, foreground, after);
     let background = window_id.filter(|_| !foreground);
     if let (Some(wid), Some(element)) = (background, target) {
         admit_background(
@@ -47,13 +49,7 @@ pub(crate) async fn focus_by_pixel(
     }
     // A focus click on a field that has the focus would drop its selection (Chromium's omnibox,
     // #4125).
-    let already_focused = match target {
-        Some(element) => {
-            element_holds_keyboard_focus(pid, window_id, element, true, foreground).await
-        }
-        None => focused_element_holds_point(pid, window_id, x, y, true).await,
-    };
-    if already_focused {
+    if focused(false).await {
         // The focus click below proves its own target.
         if let (Some(wid), None) = (background, target) {
             admit_background(pid, wid, None, BackgroundAction::WindowPointer).await?;
@@ -85,76 +81,82 @@ pub(crate) async fn focus_by_pixel(
         })
         .await
         .unwrap_or(false);
-        if !foreground {
-            if ax_written {
-                await_element_focus(pid, window_id, element, foreground).await;
-            }
-            return Ok(true);
-        }
-        if ax_written && await_element_focus(pid, window_id, element, foreground).await {
+        if (ax_written && focused(true).await) || !foreground {
             return Ok(true);
         }
     } else if !foreground || !DesktopMode::foreground() {
         // A successful AX write alone cannot confirm renderer focus.
         match click.send(os, false).await {
-            Ok(()) if await_pixel_focus(pid, window_id, x, y).await || !foreground => {
-                return Ok(true)
-            }
+            Ok(()) if focused(true).await || !foreground => return Ok(true),
             Err(refusal) if !foreground => return Err(refusal),
             _ => {}
         }
     }
     click.send(os, true).await?;
-    match target {
-        Some(element) => {
-            await_element_focus(pid, window_id, element, foreground).await;
-        }
-        None => {
-            await_pixel_focus(pid, window_id, x, y).await;
-        }
-    }
+    focused(true).await;
     Ok(true)
 }
 
 /// Longest a pixel focus-click waits for the focused element to cover its
 /// point before the keystrokes go out.
 const PX_FOCUS_SETTLE: Duration = Duration::from_millis(120);
-const PX_FOCUS_POLL: Duration = Duration::from_millis(10);
 
-/// Wait up to [`PX_FOCUS_SETTLE`] for `target` (or a descendant of it) to
-/// acquire keyboard focus without issuing a coordinate hit-test; whether it did.
-async fn await_element_focus(
+/// Check once before acting, then immediately and on native focus changes
+/// after a write or click. Only the preflight needs to prove the window
+/// independently of the focus action's own target check.
+async fn check_focus(
     pid: i32,
     window_id: Option<u32>,
-    target: &RetainedElement,
+    point: (f64, f64),
+    target: Option<&RetainedElement>,
     foreground: bool,
+    after: bool,
 ) -> bool {
-    cua_driver_core::pacing::poll_after(PX_FOCUS_SETTLE, PX_FOCUS_POLL, || {
-        element_holds_keyboard_focus(pid, window_id, target, false, foreground)
-    })
-    .await
+    let require_window = !after;
+    let target = target.cloned();
+    let read = move || match &target {
+        Some(target) => unsafe {
+            element_ptr_holds_keyboard_focus_sync(
+                pid,
+                window_id,
+                target.as_ptr(),
+                require_window,
+                foreground,
+            )
+        },
+        None => focused_element_holds_point(pid, window_id, point, require_window),
+    };
+    if !after {
+        return spawn_blocking(move || {
+            let focused = read();
+            if !focused {
+                watch_window(pid, window_id.unwrap_or_default());
+            }
+            focused
+        })
+        .await
+        .unwrap_or(false);
+    }
+    let until = Dispatch::current().limit(Instant::now() + PX_FOCUS_SETTLE);
+    await_focus(until, read).await
 }
 
-/// Async wrapper around [`element_ptr_holds_keyboard_focus_sync`].
-async fn element_holds_keyboard_focus(
-    pid: i32,
-    window_id: Option<u32>,
-    target: &RetainedElement,
-    require_window: bool,
-    foreground: bool,
-) -> bool {
-    let target = target.clone();
-    spawn_blocking(move || unsafe {
-        element_ptr_holds_keyboard_focus_sync(
-            pid,
-            window_id,
-            target.as_ptr(),
-            require_window,
-            foreground,
-        )
-    })
-    .await
-    .unwrap_or(false)
+async fn await_focus(until: Instant, mut read: impl FnMut() -> bool + Send + 'static) -> bool {
+    if Instant::now() >= until {
+        return false;
+    }
+    // A stuck AX reply cannot hold up the caller. The worker only reads
+    // and cannot start another probe once the deadline passes.
+    let task = spawn_blocking(move || {
+        wait_for_ax(until, || {
+            (Instant::now() < until && read() && Instant::now() < until).then_some(())
+        })
+        .is_some()
+    });
+    matches!(
+        tokio::time::timeout_at(until.into(), task).await,
+        Ok(Ok(true))
+    )
 }
 
 /// Whether `target_ptr` or a descendant holds `pid`'s keyboard focus. `require_window` rejects
@@ -189,22 +191,12 @@ pub(crate) unsafe fn element_ptr_holds_keyboard_focus_sync(
         && crate::ax::bindings::copy_bool_attr(target, "AXFocused") == Some(true)
 }
 
-/// Wait up to [`PX_FOCUS_SETTLE`] for the focus-click to land on the point;
-/// whether it did.
-async fn await_pixel_focus(pid: i32, window_id: Option<u32>, x: f64, y: f64) -> bool {
-    cua_driver_core::pacing::poll_after(PX_FOCUS_SETTLE, PX_FOCUS_POLL, || {
-        focused_element_holds_point(pid, window_id, x, y, false)
-    })
-    .await
-}
-
 /// Whether the focused element holds the focus at a window-local pixel (see [`focus_holds_pixel`]),
 /// with `require_window` in that exact window. What can't be proven is `false`.
-async fn focused_element_holds_point(
+fn focused_element_holds_point(
     pid: i32,
     window_id: Option<u32>,
-    x: f64,
-    y: f64,
+    (x, y): (f64, f64),
     require_window: bool,
 ) -> bool {
     use crate::ax::bindings::{
@@ -215,48 +207,44 @@ async fn focused_element_holds_point(
     let Some(wid) = window_id else {
         return false;
     };
-    tokio::task::spawn_blocking(move || {
-        let Ok(frame) = px_frame::resolve_window_px_frame(wid) else {
+    let Ok(frame) = px_frame::resolve_window_px_frame(wid) else {
+        return false;
+    };
+    let ((screen_x, screen_y), _) = frame.to_screen(x, y);
+    unsafe {
+        let in_window = |element: &Ax| {
+            !require_window
+                || crate::ax::exact_target::element_window_id(**element)
+                    .is_some_and(|window| window.is(wid))
+        };
+        let Some(focused) = focused_element_of_pid(pid).filter(in_window) else {
             return false;
         };
-        let ((screen_x, screen_y), _) = frame.to_screen(x, y);
-        unsafe {
-            let in_window = |element: &Ax| {
-                !require_window
-                    || crate::ax::exact_target::element_window_id(**element)
-                        .is_some_and(|window| window.is(wid))
-            };
-            let Some(focused) = focused_element_of_pid(pid).filter(in_window) else {
-                return false;
-            };
-            let focused_role = copy_string_attr(*focused, "AXRole");
-            let hit = element_at_screen_position(pid, screen_x, screen_y).filter(in_window);
-            let hit = hit.as_ref();
-            let focused_within_hit =
-                hit.is_some_and(|hit| crate::ax::bindings::is_self_or_ancestor(*focused, **hit));
-            let hit_reports_focus =
-                hit.is_some_and(|hit| copy_bool_attr(**hit, "AXFocused") == Some(true));
-            let hit_is_web_document = (focused_within_hit || hit_reports_focus)
-                && hit
-                    .and_then(|hit| copy_string_attr(**hit, "AXRole"))
-                    .as_deref()
-                    .is_some_and(is_web_content_role);
-            let evidence = PixelFocusEvidence {
-                focused_covers_point: element_screen_rect(*focused)
-                    .is_some_and(|rect| holds(rect, (screen_x, screen_y))),
-                focused_within_hit,
-                focused_is_text_input: focused_role
-                    .as_deref()
-                    .is_some_and(text::is_text_input_role),
-                focused_is_web_document: focused_role.as_deref().is_some_and(is_web_content_role),
-                hit_reports_focus,
-                hit_is_web_document,
-            };
-            focus_holds_pixel(evidence)
-        }
-    })
-    .await
-    .unwrap_or(false)
+        let focused_role = copy_string_attr(*focused, "AXRole");
+        let hit = element_at_screen_position(pid, screen_x, screen_y).filter(in_window);
+        let hit = hit.as_ref();
+        let focused_within_hit =
+            hit.is_some_and(|hit| crate::ax::bindings::is_self_or_ancestor(*focused, **hit));
+        let hit_reports_focus =
+            hit.is_some_and(|hit| copy_bool_attr(**hit, "AXFocused") == Some(true));
+        let hit_is_web_document = (focused_within_hit || hit_reports_focus)
+            && hit
+                .and_then(|hit| copy_string_attr(**hit, "AXRole"))
+                .as_deref()
+                .is_some_and(is_web_content_role);
+        let evidence = PixelFocusEvidence {
+            focused_covers_point: element_screen_rect(*focused)
+                .is_some_and(|rect| holds(rect, (screen_x, screen_y))),
+            focused_within_hit,
+            focused_is_text_input: focused_role
+                .as_deref()
+                .is_some_and(text::is_text_input_role),
+            focused_is_web_document: focused_role.as_deref().is_some_and(is_web_content_role),
+            hit_reports_focus,
+            hit_is_web_document,
+        };
+        focus_holds_pixel(evidence)
+    }
 }
 
 /// What the accessibility tree says about keyboard focus at a pixel.
@@ -324,6 +312,18 @@ mod tests {
         store.publish_for_session(1, 2, AxSnapshot::from_nodes(&[]), None, Some(2.5));
         assert_eq!(scale(true).unwrap(), 1.0);
         assert_eq!(scale(false).unwrap(), 2.5);
+    }
+
+    #[tokio::test]
+    async fn focus_is_checked_even_without_a_notice_but_never_after_expiry() {
+        let mut answers = [true].into_iter();
+        assert!(
+            await_focus(Instant::now() + Duration::from_secs(1), move || {
+                answers.next().unwrap()
+            })
+            .await
+        );
+        assert!(!await_focus(Instant::now(), || panic!("late focus read")).await);
     }
 
     #[test]

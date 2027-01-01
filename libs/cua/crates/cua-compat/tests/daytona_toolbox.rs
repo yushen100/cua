@@ -136,6 +136,72 @@ async fn files_report_their_own_codes_and_bulk_parts_are_matched_by_filename_sta
     );
 }
 
+/// A file is passed on as it is read, not held whole first: its body comes in
+/// pieces, and is all there.
+#[tokio::test]
+async fn a_bulk_download_streams_its_files() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const SIZE: usize = 20 << 20;
+    let g = start().await;
+    assert_eq!(g.upload("/tmp/big", &vec![b'z'; SIZE]).await, 200);
+    let body = json!({"paths": ["/tmp/big"]}).to_string();
+    let mut s = tokio::net::TcpStream::connect(g.gw.api_addr).await.unwrap();
+    let head = format!(
+        "POST /api/toolbox/{}/files/bulk-download HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        g.id,
+        g.gw.api_key,
+        body.len()
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).await.unwrap();
+    let start = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    // One HTTP chunk is what the gateway had in hand at once.
+    let (mut at, mut largest, mut whole) = (start, 0, Vec::new());
+    loop {
+        let end = at + raw[at..].windows(2).position(|w| w == b"\r\n").unwrap();
+        let line = std::str::from_utf8(&raw[at..end]).unwrap();
+        let n = usize::from_str_radix(line, 16).unwrap();
+        if n == 0 {
+            break;
+        }
+        whole.extend_from_slice(&raw[end + 2..end + 2 + n]);
+        largest = largest.max(n);
+        at = end + 2 + n + 2;
+    }
+    assert!(largest <= 4 << 20, "{largest} bytes at once");
+    assert_eq!(whole.iter().filter(|b| **b == b'z').count(), SIZE);
+    let text = String::from_utf8_lossy(&whole);
+    assert!(text.contains(&format!("Content-Length: {SIZE}\r\n")));
+}
+
+/// `/files/replace` holds the text it changes, so neither the file nor what
+/// it becomes may be of any size.
+#[tokio::test]
+async fn a_replace_refuses_what_it_could_not_hold() {
+    let g = start().await;
+    let replace = async |value: String| -> Value {
+        g.tb(reqwest::Method::POST, "/files/replace")
+            .json(&json!({"files": ["/tmp/big", "/tmp/small"], "pattern": "a", "newValue": value}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    };
+    g.upload("/tmp/big", &vec![b'a'; (64 << 20) + 1]).await;
+    g.upload("/tmp/small", b"banana").await;
+    let r = replace("o".into()).await;
+    assert_eq!(r[0]["success"], false);
+    assert!(r[0]["error"].as_str().unwrap().contains("larger than"));
+    assert_eq!(r[1]["success"], true, "{}", r[1]);
+    // A small file that would become a huge one.
+    g.upload("/tmp/big", &vec![b'a'; 1 << 20]).await;
+    let r = replace("0123456789".repeat(10)).await;
+    assert_eq!(r[0]["success"], false, "{}", r[0]);
+}
+
 #[tokio::test]
 async fn statuses_follow_the_generated_clients() {
     let g = start().await;
@@ -268,10 +334,10 @@ async fn file_calls_name_the_sandbox_user_to_an_agent_that_switches_users() {
 }
 
 /// Deleting a session ends what waits in it too: a queued command does not
-/// start once the one before it is over.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// start once the one before it is over. One worker: the delete must get
+/// through while the first command's start still holds the guest up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_deleted_session_starts_nothing_more() {
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::time::Duration;
     let g = start().await;
     let name = g.mock.names().await[0].clone();
@@ -281,15 +347,17 @@ async fn a_deleted_session_starts_nothing_more() {
         all.filter_map(|p| p.config?.env.get("CUA_SESSION_CMD").cloned())
             .collect()
     };
-    // The first command takes until it is let go.
-    let go = Arc::new(AtomicBool::new(false));
-    let wait = go.clone();
+    // The first command takes until it is let go, or gives up so that a delete
+    // that waits for it fails the test.
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(Some(wait));
     *state.script_handler.lock().unwrap() = Some(Arc::new(move |_, line| {
         if !line.contains(".cua-sessions/") || !line.contains("eval") {
             return None;
         }
-        while !wait.load(SeqCst) {
-            std::thread::sleep(Duration::from_millis(5));
+        let held = wait.lock().unwrap().take();
+        if let Some(wait) = held {
+            let _ = wait.recv_timeout(Duration::from_secs(20));
         }
         Some((0, vec![], vec![]))
     }));
@@ -311,7 +379,7 @@ async fn a_deleted_session_starts_nothing_more() {
         .await
         .unwrap();
     assert!(r.status().is_success(), "{}", r.status());
-    go.store(true, SeqCst);
+    go.send(()).expect("the delete waited for the command");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(commands(&state), ["first"]);
 }

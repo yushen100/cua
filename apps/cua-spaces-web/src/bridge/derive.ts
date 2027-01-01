@@ -315,15 +315,18 @@ export function isThisMachine(space: Pick<Space, "id">, host: Pick<HostStatus, "
   if (host?.machineId && space.id === `relay:${host.machineId}`) return true;
   if (!host?.directUrl || !space.id.startsWith("direct:")) return false;
   const address = space.id.slice("direct:".length);
-  // `host:port` and nothing else: a path or a login is another address.
-  if (/[/\\?#@\s]/.test(address)) return false;
+  // `host:port` and nothing else: a path or a login is another address. The
+  // port must be written: every id the core lists has one, and a missing one is
+  // never read from `directUrl`'s scheme (the core would take it as 3211).
+  if (/[/\\?#@\s]/.test(address) || !/:\d+$/.test(address)) return false;
   const own = endpointOf(host.directUrl);
   return own !== null && own === endpointOf(`http://${address}`);
 }
 
-/** `host:port` of an http(s) `url`, in one spelling and with the port its
- * scheme implies; null for anything else. */
-function endpointOf(url: string): string | null {
+/** `host:port` of an http(s) `url`, in one spelling (IPv6 bracketed) and always
+ * with its port, the one its scheme implies when `url` has none; null for
+ * anything else. What follows `direct:` in a Space id. */
+export function endpointOf(url: string): string | null {
   try {
     const { protocol, hostname, port } = new URL(url);
     const implied = { "http:": "80", "https:": "443" }[protocol];
@@ -629,8 +632,23 @@ export function isHostServiceStopped(host: HostStatus | null | undefined): boole
   return sharesAnything && host.service.installed && !host.service.running;
 }
 
+/** The Spaces on each machine, in roster order, by machine id. Each Space is
+ * placed once, not once per machine: every step of a create lists them again. */
+function spaceIdsByMachine(spaces: readonly Space[], rows: MachineRow[]): Map<string, string[]> {
+  const byMachine = new Map<string, string[]>();
+  for (const s of spaces) {
+    const id = machineIdOf(s, rows, spaces);
+    if (id === undefined) continue;
+    const ids = byMachine.get(id);
+    if (ids) ids.push(s.id);
+    else byMachine.set(id, [s.id]);
+  }
+  return byMachine;
+}
+
 export function toMachines(rows: MachineRow[], spaces: Space[], core?: CoreClient, nowSecs?: number): Machine[] {
   rows = mergeMachineRows(rows, core, nowSecs);
+  const spaceIds = spaceIdsByMachine(spaces, rows);
   return rows.map((m) => {
     const notSharing = notSharingOf(m.limits, m.online);
     const serviceStopped = Boolean(m.current && isHostServiceStopped(m.host));
@@ -650,7 +668,7 @@ export function toMachines(rows: MachineRow[], spaces: Space[], core?: CoreClien
       lastSeen: m.lastSeen ?? undefined,
       arch: m.arch,
       limits: realLimits(m.limits),
-      spaceIds: spaces.filter((s) => machineIdOf(s, rows, spaces) === m.id).map((s) => s.id),
+      spaceIds: spaceIds.get(m.id) ?? [],
       panel: m.current && m.host && core ? hostPanel(core, m.host) : undefined,
       ...(m.current && m.host?.progress ? { hostProgress: m.host.progress } : {}),
       ...(notSharing ? { notSharing } : {}),

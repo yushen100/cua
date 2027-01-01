@@ -42,6 +42,7 @@ const uniffiSecretFields = {
     "RegistrySecret.Basic": ["password"],
     "SandboxCreateOptions": ["token", "env"],
     "ServiceEndpoint": ["headers"],
+    "Share": ["url"],
     "SpaceAgentOptions": ["env"],
     "SpaceCreateOptions": ["env"],
     "SpaceServiceDef": ["env"],
@@ -18791,7 +18792,8 @@ export const Share = (() => {
     const defaults = () => ({
     });
     const create = (() => {
-        return uniffiCreateRecord<Share, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<Share, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("Share", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -18804,7 +18806,7 @@ const FfiConverterTypeShare = (() => {
     type TypeName = Share;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("Share", {
                 id: FfiConverterString.read(from),
                 url: FfiConverterString.read(from),
                 name: FfiConverterOptionalString.read(from),
@@ -18822,7 +18824,7 @@ const FfiConverterTypeShare = (() => {
                 allow: FfiConverterSequenceString.read(from),
                 waiting: FfiConverterOptionalString.read(from),
                 waitingText: FfiConverterOptionalString.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.id, into);
@@ -35616,7 +35618,8 @@ export interface SandboxLike {
  * Runs `line` with `/bin/sh -c` in the guest without cua-spacesd, to
  * completion (default timeout 120 s). Local macOS Lume sandboxes only:
  * over `lume ssh`, stdout and stderr kept apart, no stdin. Others fail
- * with `Unsupported`.
+ * with `Unsupported`. More than 64 MiB of output ends the command with
+ * an error.
  */
     guestSh(line: string, timeoutMs: number | undefined, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<ProcessOutput>;
 /**
@@ -36011,7 +36014,8 @@ private constructor(pointer: UniffiHandle) {
  * Runs `line` with `/bin/sh -c` in the guest without cua-spacesd, to
  * completion (default timeout 120 s). Local macOS Lume sandboxes only:
  * over `lume ssh`, stdout and stderr kept apart, no stdin. Others fail
- * with `Unsupported`.
+ * with `Unsupported`. More than 64 MiB of output ends the command with
+ * an error.
  */
     async guestSh(line: string, timeoutMs: number | undefined = undefined, asyncOpts_?: { signal: AbortSignal }): Promise<ProcessOutput> /*throws*/ {
     const __stack = uniffiIsDebug ? new Error().stack : undefined;
@@ -50259,7 +50263,7 @@ function uniffiEnsureInitialized() {
     if (nativeModule().uniffi_cua_sdk_checksum_method_sandbox_guest_screenshot() !== 32967) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_sdk_checksum_method_sandbox_guest_screenshot");
     }
-    if (nativeModule().uniffi_cua_sdk_checksum_method_sandbox_guest_sh() !== 60564) {
+    if (nativeModule().uniffi_cua_sdk_checksum_method_sandbox_guest_sh() !== 32819) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_sdk_checksum_method_sandbox_guest_sh");
     }
     if (nativeModule().uniffi_cua_sdk_checksum_method_sandbox_id() !== 11596) {

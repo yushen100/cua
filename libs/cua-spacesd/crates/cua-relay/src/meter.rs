@@ -41,7 +41,7 @@
 // Handlers short-circuit with ready-made responses.
 #![allow(clippy::result_large_err)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -377,7 +377,7 @@ struct State {
     teams: HashMap<String, HashSet<String>>,
     dirty: bool,
     /// Usage events waiting to be sent (bounded by [`MAX_EVENTS`]).
-    events: Vec<serde_json::Value>,
+    events: VecDeque<serde_json::Value>,
 }
 
 /// Most usage events held for sending; older ones are dropped.
@@ -664,6 +664,11 @@ impl Meter {
     /// Replaces where plans and teams come from (a team directory).
     pub fn set_plan_source(&self, source: Arc<dyn PlanSource>) {
         *self.source.write().expect("plan source") = source;
+        self.refresh_users();
+    }
+
+    /// Re-reads the plan and team of everyone metered.
+    fn refresh_users(&self) {
         let users: Vec<String> = {
             let st = self.state.lock().expect("meter");
             st.users.keys().cloned().collect()
@@ -724,9 +729,11 @@ impl Meter {
         }
     }
 
-    /// Where relay teams come from, so a paying team pools its members.
+    /// Where relay teams come from, so a paying team pools its members
+    /// (those restored from the usage file included).
     pub fn set_team_directory(&self, directory: Arc<dyn TeamDirectory>) {
         *self.directory.write().expect("team directory") = Some(directory);
+        self.refresh_users();
     }
 
     /// Records a proxied stream of `who` to `machine` opening. Returns the
@@ -1187,7 +1194,7 @@ impl Meter {
                 u.reported = u.secs;
             }
         }
-        std::mem::take(&mut st.events)
+        Vec::from(std::mem::take(&mut st.events))
     }
 
     /// Writes the usage file when something changed (at most every
@@ -1394,9 +1401,9 @@ fn apply(st: &mut State, user: &str, email: Option<&str>, a: Assignment) {
 
 fn push_event(st: &mut State, event: serde_json::Value) {
     if st.events.len() >= MAX_EVENTS {
-        st.events.remove(0);
+        st.events.pop_front();
     }
-    st.events.push(event);
+    st.events.push_back(event);
 }
 
 impl TeamDirectory for crate::teams::Teams {
@@ -1463,10 +1470,7 @@ async fn usage(Extract(relay): Extract<Relay>, headers: HeaderMap) -> Response {
         }
         Err(e) => {
             auth_log::rejected(&headers, Route::Machines, e.reason, Some(&e.facts));
-            error(
-                StatusCode::UNAUTHORIZED,
-                format!("invalid account token: {e}"),
-            )
+            error(StatusCode::UNAUTHORIZED, e.client_message())
         }
     }
 }
@@ -1913,6 +1917,50 @@ mod tests {
         assert_eq!(m.usage(&ada).hours_used, 1.5);
     }
 
+    #[test]
+    fn hours_restored_after_a_restart_count_in_the_team_pool() {
+        struct Dir;
+        impl TeamDirectory for Dir {
+            fn memberships(&self, _: &str) -> Vec<Membership> {
+                vec![Membership {
+                    team: "team-x".into(),
+                    members: 2,
+                }]
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let plans = dir.path().join("plans.json");
+        std::fs::write(
+            &plans,
+            r#"{"teams": {"team-x": {"plan": "teams", "seats": 1}}}"#,
+        )
+        .unwrap();
+        let config = MeterConfig {
+            usage_file: Some(dir.path().join("machines.usage.json")),
+            plans_file: Some(plans),
+            allowances: parse_allowances("free=2/20,teams=5/1").unwrap(),
+            enforce_plans: parse_plan_set("teams"),
+            ..fast()
+        };
+        let (ada, bob) = (who("ada", "ada@x.io"), who("bob", "bob@x.io"));
+        let m = meter(config.clone());
+        m.set_team_directory(Arc::new(Dir));
+        let (g, _) = m.enter(&bob, "mach-1").unwrap();
+        let now = now_secs();
+        m.tick(Duration::ZERO, now);
+        m.tick(Duration::from_secs(7200), now);
+        m.persist(true);
+        m.flush_blocking(Duration::from_secs(10));
+        drop((g, m));
+
+        // Bob does not connect again; his two hours still fill the pool's one.
+        let m = meter(config);
+        m.set_team_directory(Arc::new(Dir));
+        assert_eq!(m.usage(&ada).hours_used, 2.0);
+        let refused = m.enter_enforced(&ada, "mach-2").unwrap_err();
+        assert_eq!(refused.code, "plan_limit_hours");
+    }
+
     #[tokio::test]
     async fn erasing_a_user_drops_usage_events_and_the_file_row() {
         let dir = tempfile::tempdir().unwrap();
@@ -2043,6 +2091,12 @@ mod tests {
         assert_eq!((v.live_sessions, v.hours_used), (1, 0.0));
     }
 
+    /// The instant `age` ago.
+    fn ago(age: Duration) -> Instant {
+        let at = Instant::now().checked_sub(age);
+        at.expect("the clock is old enough")
+    }
+
     #[test]
     fn a_relayed_mesh_session_accrues_hours_while_its_packets_cross_the_relay() {
         let m = meter(fast());
@@ -2054,7 +2108,7 @@ mod tests {
         assert_eq!(m.usage(&ada).hours_used, 0.5);
         // The path went direct: relayed packets stop, and LINGER after the
         // last one so do the hours (the session stays live).
-        let long_ago = Instant::now() - LINGER - Duration::from_secs(1);
+        let long_ago = ago(LINGER + Duration::from_secs(1));
         m.state
             .lock()
             .unwrap()
@@ -2065,7 +2119,7 @@ mod tests {
             .get_mut("mach-1")
             .unwrap()
             .relay_seen = Some(long_ago);
-        m.relayed("ada", "mach-1", long_ago - Duration::from_secs(5)); // older: ignored
+        m.relayed("ada", "mach-1", ago(LINGER + Duration::from_secs(6))); // older: ignored
         m.tick(Duration::from_secs(1800), OCT);
         let v = m.usage(&ada);
         assert_eq!((v.live_sessions, v.hours_used), (1, 0.5));
@@ -2097,7 +2151,7 @@ mod tests {
             .sessions
             .get_mut("mach-1")
             .unwrap()
-            .relay_seen = Some(Instant::now() - LINGER - Duration::from_secs(1));
+            .relay_seen = Some(ago(LINGER + Duration::from_secs(1)));
         m.tick(Duration::from_secs(3600), OCT);
         let v = m.usage(&ada);
         assert_eq!((v.live_sessions, v.hours_used), (1, 1.0));
@@ -2127,6 +2181,23 @@ mod tests {
         );
         assert_eq!(v.reasons, vec!["sessions"]);
         assert!(m.usage(&ada).soft_limit_reached);
+    }
+
+    #[test]
+    fn events_at_capacity_drop_the_oldest_and_keep_the_newest() {
+        let m = meter(fast());
+        let mut st = m.state.lock().unwrap();
+        for i in 0..MAX_EVENTS + 50 {
+            push_event(&mut st, serde_json::json!({"n": i}));
+        }
+        assert_eq!(st.events.len(), MAX_EVENTS);
+        assert_eq!(st.events.front().unwrap()["n"], 50);
+        assert_eq!(st.events.back().unwrap()["n"], MAX_EVENTS + 49);
+        drop(st);
+        let taken = m.take_events(false);
+        assert_eq!(taken.len(), MAX_EVENTS);
+        assert_eq!(taken[0]["n"], 50);
+        assert_eq!(taken[MAX_EVENTS - 1]["n"], MAX_EVENTS + 49);
     }
 
     #[test]

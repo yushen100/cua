@@ -417,6 +417,8 @@ mod tests {
             "perception parse --image a.png --capture c.json --json",
             "kwin-capture on --override-portal-deny",
             "autostart kick",
+            // What the UAC relaunch in autostart.rs runs.
+            "autostart enable --elevated",
             "telemetry install-event",
             "dump-docs --type cli -p",
             "call click {} --socket /s --screenshot-out-file a.png",
@@ -436,6 +438,8 @@ mod tests {
             "skills",
             "skills install --from=main --all-platforms --force",
             "skills update --from main --all-platforms",
+            "skills update --replace-copies",
+            "skills install --migrate-copies",
             "skills uninstall --all",
             "skills path",
             "manifest -p",

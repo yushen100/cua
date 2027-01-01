@@ -3,7 +3,7 @@
 
 //! Media plane tests with fake providers (no platform code, host-safe).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -292,11 +292,15 @@ impl WindowGeometryProvider for Geometry {
 struct RecordingInput {
     batches: Mutex<Vec<InteractiveInputBatch>>,
     released: AtomicU64,
+    /// How many batches were delivered before each `release_all`.
+    released_after: Mutex<Vec<usize>>,
     /// Whose lease each `release_all` was for.
     released_by: Mutex<Vec<String>>,
     /// How long each dispatch takes (a tool-backed Hyprland lease on an
     /// emulated guest takes seconds).
     dispatch_ms: AtomicU64,
+    /// Deliveries wait (up to 30 s) while this is set.
+    stuck: AtomicBool,
 }
 
 struct InputLeaseImpl(Arc<RecordingInput>, String);
@@ -309,6 +313,12 @@ impl InteractiveInputLease for InputLeaseImpl {
         std::thread::sleep(Duration::from_millis(
             self.0.dispatch_ms.load(Ordering::SeqCst),
         ));
+        for _ in 0..30_000 {
+            if !self.0.stuck.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         self.0.batches.lock().unwrap().push(batch.clone());
         Ok(InteractiveInputOutcome {
             through_sequence: batch.first_sequence + batch.events.len() as u64 - 1,
@@ -318,6 +328,8 @@ impl InteractiveInputLease for InputLeaseImpl {
     }
 
     fn release_all(&self) {
+        let delivered = self.0.batches.lock().unwrap().len();
+        self.0.released_after.lock().unwrap().push(delivered);
         self.0.released_by.lock().unwrap().push(self.1.clone());
         self.0.released.fetch_add(1, Ordering::SeqCst);
     }
@@ -933,6 +945,67 @@ async fn slow_input_delivery_does_not_block_the_socket_and_stays_ordered() {
         .map(|batch| batch.first_sequence)
         .collect();
     assert_eq!(delivered, vec![1, 3]);
+}
+
+/// A delivery that is stuck fills the socket's queue. The batches past it are
+/// refused at once, those before it are still delivered in order, and what
+/// they left held is let go where the gap is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn input_past_a_full_queue_is_refused_and_held_keys_are_released() {
+    const QUEUED: u64 = 64;
+    let fixture = fixture();
+    fixture.input.stuck.store(true, Ordering::SeqCst);
+    let opened = open(&fixture, params(window())).await;
+    let mut viewer = opened.session.attach().unwrap();
+    drain(&viewer);
+    // The first reaches the worker, the others wait behind it. `handle` gives
+    // each some time to be delivered, which none will be.
+    viewer.handle(key_batch(1)).await;
+    let mut first = 3;
+    for _ in 0..QUEUED {
+        let queued = viewer.handle(key_batch(first));
+        let waited = tokio::time::timeout(Duration::from_millis(1), queued).await;
+        assert!(waited.is_err(), "batch {first} was answered");
+        first += 2;
+    }
+    assert!(controls(&drain(&viewer)).is_empty());
+    for _ in 0..3 {
+        viewer.handle(key_batch(first)).await;
+        let replies = controls(&drain(&viewer));
+        let [ServerMessage::InteractiveInputAcknowledgement(ack)] = &replies[..] else {
+            panic!("unexpected {replies:?}");
+        };
+        assert!(!ack.delivered);
+        assert_eq!(ack.through_sequence, first + 1);
+        assert_eq!(
+            ack.error.as_ref().unwrap().code,
+            cua_media_protocol::ActionErrorCode::RateLimited
+        );
+        first += 2;
+    }
+
+    fixture.input.stuck.store(false, Ordering::SeqCst);
+    let mut acks = controls_eventually(&viewer, QUEUED as usize + 1).await;
+    // There is room again, and no sequence gap.
+    viewer.handle(key_batch(first)).await;
+    acks.extend(controls_eventually(&viewer, 1).await);
+    let delivered: Vec<u64> = acks
+        .iter()
+        .map(|reply| match reply {
+            ServerMessage::InteractiveInputAcknowledgement(ack) if ack.delivered => {
+                ack.through_sequence
+            }
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    let mut expected: Vec<u64> = (1..=QUEUED + 1).map(|batch| batch * 2).collect();
+    expected.push(first + 1);
+    assert_eq!(delivered, expected);
+    // Once, for the three batches refused in a row.
+    assert_eq!(
+        *fixture.input.released_after.lock().unwrap(),
+        [QUEUED as usize + 1]
+    );
 }
 
 #[tokio::test]
@@ -1695,6 +1768,43 @@ async fn a_resize_that_cannot_start_keeps_the_running_capture() {
     assert_eq!(fixture.capture.sinks.lock().unwrap().len(), 2);
 }
 
+/// The window goes away while its stream is resized, which is also why the
+/// new capture cannot start. Only the running one reports it, and only once.
+#[tokio::test]
+async fn a_window_that_closes_while_a_resize_fails_ends_its_session() {
+    let fixture = fixture();
+    let opened = open(&fixture, params(window())).await;
+    let viewer = opened.session.attach().unwrap();
+    drain(&viewer);
+    let capture = fixture.capture.clone();
+    *fixture.capture.on_start.lock().unwrap() =
+        Some(Box::new(move || capture.event(CaptureEvent::Closed)));
+    fixture.capture.refuses.store(true, Ordering::SeqCst);
+    assert!(opened.session.set_preferences(0, 720, 0).is_err());
+    assert!(
+        matches!(drain(&viewer).last(), Some(Outbound::Close(4410))),
+        "the viewer kept a frozen picture"
+    );
+    assert_eq!(fixture.runtime.session_count(), 0);
+}
+
+/// Later frames of the running capture build on the ones it sends while the
+/// new one fails to start.
+#[tokio::test]
+async fn a_resize_that_cannot_start_loses_no_frame() {
+    let fixture = fixture();
+    let opened = open(&fixture, params(window())).await;
+    let viewer = opened.session.attach().unwrap();
+    assert_eq!(videos(&drain(&viewer)).len(), 1);
+    let capture = fixture.capture.clone();
+    *fixture.capture.on_start.lock().unwrap() =
+        Some(Box::new(move || capture.emit(false, 640, 480, 1)));
+    fixture.capture.refuses.store(true, Ordering::SeqCst);
+    assert!(opened.session.set_preferences(0, 720, 0).is_err());
+    fixture.capture.emit(false, 640, 480, 1);
+    assert_eq!(videos(&drain(&viewer)).len(), 2, "a frame was lost");
+}
+
 #[tokio::test]
 async fn resizes_at_the_same_time_leave_the_newest_capture_running() {
     let fixture = fixture();
@@ -1938,7 +2048,7 @@ async fn a_socket_attaching_as_another_leaves_is_not_left_on_a_paused_capture() 
                 busy.wait();
                 drop(leaving);
             });
-            opened.session.request_keyframe_now();
+            opened.session.force_keyframe();
             opened.session.attach().unwrap()
         });
         assert_ne!(
@@ -1958,4 +2068,107 @@ async fn an_audio_source_named_twice_is_captured_once() {
     let opened = open(&fixture, with_audio).await;
     assert_eq!(opened.audio.as_ref().unwrap().tracks.len(), 1);
     assert_eq!(fixture.audio.sinks.lock().unwrap().len(), 1);
+}
+
+/// The only viewer of a session, as its capture thread sees it.
+fn only_viewer(opened: &OpenedMedia) -> Arc<super::viewer::ViewerShared> {
+    let viewers = opened.session.viewers.lock().unwrap();
+    assert_eq!(viewers.len(), 1);
+    viewers[0].clone()
+}
+
+/// A frame is cached for replay before it is handed to the viewers, so a
+/// socket that attaches in between has it already when it comes.
+#[tokio::test]
+async fn a_frame_that_was_replayed_on_attach_is_not_sent_again() {
+    let fixture = fixture();
+    let opened = open(&fixture, params(display())).await;
+    fixture.capture.emit(false, 640, 480, 1);
+    let viewer = opened.session.attach().unwrap();
+    let replayed = videos(&drain(&viewer));
+    assert_eq!(replayed.len(), 2);
+    only_viewer(&opened).push_video(&replayed[1], false);
+    assert!(videos(&drain(&viewer)).is_empty(), "the frame came twice");
+    fixture.capture.emit(false, 640, 480, 1);
+    let next = videos(&drain(&viewer));
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].sequence(), replayed[1].sequence() + 1);
+}
+
+/// The other way around: the frame came before the replay that lacks it.
+#[tokio::test]
+async fn nothing_that_depends_on_a_missed_frame_is_sent() {
+    let fixture = fixture();
+    let opened = open(&fixture, params(display())).await;
+    let viewer = opened.session.attach().unwrap();
+    assert_eq!(videos(&drain(&viewer)).len(), 1);
+    let missed = std::mem::take(&mut *opened.session.viewers.lock().unwrap());
+    fixture.capture.emit(false, 640, 480, 1);
+    *opened.session.viewers.lock().unwrap() = missed;
+    let before = fixture.capture.keyframe_requests.load(Ordering::SeqCst);
+    fixture.capture.emit(false, 640, 480, 1);
+    assert!(
+        videos(&drain(&viewer)).is_empty(),
+        "a frame was sent without the one it depends on"
+    );
+    assert!(fixture.capture.keyframe_requests.load(Ordering::SeqCst) > before);
+    fixture.capture.emit(true, 640, 480, 1);
+    fixture.capture.emit(false, 640, 480, 1);
+    let recovered = videos(&drain(&viewer));
+    assert_eq!(recovered.len(), 2);
+    assert!(recovered[0].keyframe);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_cannot_flood_the_shared_encoder_with_keyframe_requests() {
+    let fixture = fixture();
+    fixture.runtime.set_idle_keyframe_interval(None);
+    let opened = open(&fixture, params(display())).await;
+    let mut viewer = opened.session.attach().unwrap();
+    drain(&viewer);
+    let before = fixture.capture.keyframe_requests.load(Ordering::SeqCst);
+    for _ in 0..100 {
+        viewer
+            .handle(ClientMessage::RequestKeyframe {
+                session_id: WindowSessionId(String::new()),
+            })
+            .await;
+    }
+    // Every request is answered, and the first one is served at once.
+    assert_eq!(controls(&drain(&viewer)).len(), 100);
+    assert_eq!(
+        fixture.capture.keyframe_requests.load(Ordering::SeqCst),
+        before + 1
+    );
+    // The IDR may have been under way when the others were made: they get one.
+    fixture.capture.emit(true, 640, 480, 1);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        fixture.capture.keyframe_requests.load(Ordering::SeqCst),
+        before + 2
+    );
+}
+
+/// The socket reads on until it has written the close, so what a revoked
+/// client had already sent still arrives.
+#[tokio::test]
+async fn a_revoked_session_performs_no_actions() {
+    let fixture = fixture();
+    let opened = open(&fixture, params(window())).await;
+    let mut viewer = opened.session.attach().unwrap();
+    drain(&viewer);
+    let _permit = fixture.actions_finish.clone().acquire_owned().await;
+    fixture.runtime.close_all(4401);
+    viewer
+        .handle(ClientMessage::Action(cua_media_protocol::ActionRequest {
+            action_id: "late".into(),
+            session_id: WindowSessionId(String::new()),
+            tool: "click".into(),
+            arguments: cua_media_protocol::Value::Null,
+            basis: cua_media_protocol::ActionBasis::None,
+        }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(fixture.actions_running.load(Ordering::SeqCst), 0);
+    assert!(matches!(drain(&viewer).as_slice(), [Outbound::Close(4401)]));
 }

@@ -14,6 +14,7 @@ mod coalesce;
 pub(crate) mod displays;
 mod frame_status;
 pub mod live;
+mod menu_bar;
 mod parent;
 mod pixels;
 mod sck;
@@ -47,8 +48,9 @@ pub fn prewarm_visible_frame() {
 }
 
 use crate::{
+    ax::exact_target::{GATE_PHASE_PANEL_SERVICE, GATE_PHASE_WINDOWSERVER},
     capture_consent,
-    event_cache::Bounded,
+    event_cache::{Bounded, GaveUp},
     windows::{self, WindowDescription},
 };
 use core_graphics::display::CGDirectDisplayID;
@@ -72,7 +74,7 @@ use cursor_overlay::capture_exclusion::{
 use objc2::rc::autoreleasepool;
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, LazyLock,
     },
     time::{Duration, Instant},
@@ -315,8 +317,8 @@ fn route_recording<T>(
 /// metadata lookups in time. Starting cold ScreenCaptureKit and SkyLight
 /// captures against that saturated WindowServer adds load and fails too, so
 /// the capture ends there. Clean refusals (covered, off screen, stale, panel,
-/// invalid frame, ...), a wedged worker (`Stalled`) and worker start failures
-/// hand off.
+/// bounded panel-check timeout while capture budget remains, invalid frame,
+/// ...), a wedged worker (`Stalled`) and worker start failures hand off.
 fn shared_display_hands_off(skip: &ShotAttempt) -> bool {
     skip.outcome != AttemptOutcome::SkippedBudget
 }
@@ -709,14 +711,34 @@ pub(crate) struct KnownSize {
     pub source: &'static str,
 }
 
-/// What a capture of `window` would measure. An error says why it has to be
-/// taken: the size is not certain, or the capture would be refused. Returns
+/// Why the size of a window is not known without a capture.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SizeUnknown {
+    /// The size is not certain, or a capture would be refused: take one.
+    NeedsCapture(&'static str),
+    /// The Open/Save panel-service check did not answer in time (either its
+    /// own limit elapsed or a caller deadline expired during the panel check).
+    /// A capture would wait on it again.
+    PanelServiceTimedOut,
+}
+
+pub(crate) fn not_a_panel(is_panel: Result<bool, GaveUp>) -> Result<(), SizeUnknown> {
+    match is_panel {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(SizeUnknown::NeedsCapture("it is an Open or Save panel")),
+        Err(GaveUp) => Err(SizeUnknown::PanelServiceTimedOut),
+    }
+}
+
+/// What a capture of `window` would measure, or why that is unknown. Returns
 /// [`Bounded::TimedOut`] if a single-flight display or parent lookup reaches
-/// `deadline`.
-pub(crate) fn known_window_size_within(
+/// `deadline`, and [`SizeUnknown::PanelServiceTimedOut`] when the Open/Save
+/// panel-service check times out or gives up.
+pub(crate) fn known_window_size_within_phase(
     window: &WindowDescription,
     deadline: Option<Instant>,
-) -> Bounded<Result<KnownSize, &'static str>> {
+    phase: Option<&AtomicU8>,
+) -> Bounded<Result<KnownSize, SizeUnknown>> {
     let Bounded::Ready(displays) = displays::active_within(deadline) else {
         return Bounded::TimedOut;
     };
@@ -727,15 +749,16 @@ pub(crate) fn known_window_size_within(
             source,
         }
     };
+    let needs_capture = |why| Bounded::Ready(Err(SizeUnknown::NeedsCapture(why)));
     let known = match shown_size(window, &displays, screenshot_size) {
         Some(shown) => sized("screenshot")(shown),
         None => {
             let Some(certain) = displays::certain_size(window, &displays).map(sized("computed"))
             else {
-                return Bounded::Ready(Err("no screenshot of it, and its bounds do not tell"));
+                return needs_capture("no screenshot of it, and its bounds do not tell");
             };
             if windows::on_current_space_for_description(window) == Some(false) {
-                return Bounded::Ready(Err("it is on another Space"));
+                return needs_capture("it is on another Space");
             }
             certain
         }
@@ -746,16 +769,26 @@ pub(crate) fn known_window_size_within(
         return Bounded::TimedOut;
     };
     if parent != Some(None) {
-        return Bounded::Ready(Err("it has a parent, or none could be read"));
+        return needs_capture("it has a parent, or none could be read");
     }
-    if windows::is_open_save_panel(window) {
-        return Bounded::Ready(Err("it is an Open or Save panel"));
+    if let Some(phase) = phase {
+        phase.store(GATE_PHASE_PANEL_SERVICE, Ordering::Release);
+    }
+    let panel = windows::is_open_save_panel_within(window, deadline);
+    if let Some(phase) = phase {
+        phase.store(GATE_PHASE_WINDOWSERVER, Ordering::Release);
+    }
+    let Bounded::Ready(is_panel) = panel else {
+        return Bounded::Ready(Err(SizeUnknown::PanelServiceTimedOut));
+    };
+    if let Err(unknown) = not_a_panel(is_panel) {
+        return Bounded::Ready(Err(unknown));
     }
     if refuse_without_direct_capture_consent().is_err() {
-        return Bounded::Ready(Err("captures have no consent"));
+        return needs_capture("captures have no consent");
     }
     if !crate::permissions::status::screen_recording_granted_cached() {
-        return Bounded::Ready(Err("Screen Recording is not granted"));
+        return needs_capture("Screen Recording is not granted");
     }
     Bounded::Ready(Ok(known))
 }

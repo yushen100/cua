@@ -32,7 +32,9 @@ mod target;
 mod transport;
 
 pub use cua_driver_sdk::{
-    ActiveContext, CaptureFilter, ExcludedAppsPolicy, ScreenLockState, ScreenLockStatus,
+    ActiveContext, BrowserEngineFamily, BrowserPage, BrowserTab, BrowserTabSelection,
+    BrowserTabsStatus, BrowserWindowTabs, CaptureFilter, DefaultApps, ExcludedAppsPolicy,
+    PreferredApp, PreferredAppSource, ScreenLockState, ScreenLockStatus,
 };
 pub use direct::serve_registry;
 pub use dispatch::invoke_daemon_tool;
@@ -42,7 +44,7 @@ pub use sdk_adapter::SdkAdapter;
 use cua_driver_core::ipc::lanes::{self, Surface};
 
 use anyhow::{ensure, Context, Result};
-use camera::{Camera, FrameCheck};
+use camera::{Camera, Capture, FrameCheck};
 use cua_driver_contract::ActionEffect;
 use cua_driver_core::desktop_state::{DesktopMode, FocusCleanupError};
 use cua_driver_sdk::{CuaDriver, ToolResult};
@@ -828,6 +830,16 @@ impl Live {
             now = self.wait(camera.as_mut(), until, end, log).await?;
             next = select(&self.windows, &now, current);
         }
+        if log.completed_input()
+            && next == current
+            && matches!(turn.actions.last(), Some(program::Action::Drag(_)))
+        {
+            if let Some(camera) = camera.as_mut() {
+                camera.settle().await;
+                now = self.windows(log).await?;
+                next = select(&self.windows, &now, current);
+            }
+        }
         if let (Some(role), Some(parent), Some(popup)) = (tooltip_role, current, next) {
             if let Some(image) = self.hover_preview(role, parent, popup, &now).await? {
                 log.push("Native tooltip (read only). Use the following window view for input.");
@@ -867,9 +879,9 @@ impl Live {
             .as_ref()
             .filter(|c| c.media.retry_ready())
             .map(|c| c.window);
-        if let Some(old) = camera.take_if(|c| {
-            Some(c.window) != next || c.ended() || retry.is_some() || c.settings != capture
-        }) {
+        if let Some(old) =
+            camera.take_if(|c| !c.matches(next, capture) || c.ended() || retry.is_some())
+        {
             old.close().await;
         }
         // AX and capture can straddle a dialog appearing. Reconcile once
@@ -910,7 +922,16 @@ impl Live {
             if let Some(ms) = walk_timeout {
                 args["timeout_ms"] = json!(ms);
             }
-            let result = frame::read(&self.driver, args).await?;
+            let paints = camera.as_ref().map(Camera::paints);
+            let mut result = frame::read(&self.driver, args).await?;
+            let walked = !turn.image_only && !turn.actions.is_empty();
+            if let (Some(camera), Some(paints), Some(frame)) =
+                (camera.as_mut(), paints, result.frame.as_mut())
+            {
+                if camera.outdated(paints, walked) {
+                    camera.refresh(frame).await;
+                }
+            }
             let after = if started {
                 self.startup_windows(log).await?
             } else {
@@ -940,7 +961,7 @@ impl Live {
                     );
                     continue;
                 }
-                observation = Some((id, result));
+                observation = Some(result);
                 break;
             }
             next = select(&self.windows, &after, Some(id));
@@ -955,7 +976,7 @@ impl Live {
             observation.is_none() || current.is_none(),
             log,
         );
-        let Some((id, result)) = observation else {
+        let Some(result) = observation else {
             if next.is_some() {
                 log.fail("Windows are still changing. Observe again before continuing.");
             } else {
@@ -965,7 +986,7 @@ impl Live {
         };
         let mut camera = camera.take().context("window watch closed")?;
         match self
-            .observe(id, result, &mut camera, turn.image_only, log)
+            .observe(result, &mut camera, capture, turn.image_only, log)
             .await
         {
             Ok(view) => Ok(Some((view, camera))),
@@ -1229,12 +1250,13 @@ impl Live {
 
     async fn observe(
         &mut self,
-        id: u64,
         r: frame::WindowRead,
         camera: &mut Camera,
+        capture: Capture,
         image_only: bool,
         log: &mut Journal,
     ) -> Result<View> {
+        let id = camera.window;
         let data = r.data;
         let frame = window_image(id, r.frame.as_ref(), &data, self.driver.foreground)?;
         self.views += 1;
@@ -1286,7 +1308,7 @@ impl Live {
             log.push("Image for observation only. Coordinate input unavailable.");
         }
         camera.renew(&frame);
-        log.image(camera.settings.encode(frame.pixels).await?);
+        log.image(capture.encode(frame.pixels).await?);
         Ok(view)
     }
 }

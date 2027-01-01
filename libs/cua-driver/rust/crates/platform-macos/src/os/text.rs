@@ -16,7 +16,6 @@ use super::{
         LOCKED_KEYS_STOPPED,
     },
     pixel_focus::focus_by_pixel,
-    popup::app_counts_itself_active,
     refuse::{input_failed, needs_window, refuse_if_disabled},
     value::is_binding_target_role,
     Native,
@@ -49,8 +48,8 @@ use cua_driver_core::{
     background_input::BackgroundAction,
     os::{notes, Aimed, Attempt, DeliveryOutcome, ElementName, Input, Refusal, RefusalCode, Text},
     typed_text::{
-        appends_prefix, await_typed_delivery, ax_insert_progress, reported_delivery, retype_from,
-        TypedProgress, DELIVERY_DRAIN_TIMEOUT,
+        appends_prefix, await_typed_delivery, ax_insert_progress, normalize_newlines,
+        reported_delivery, retype_from, TypedProgress, DELIVERY_DRAIN_TIMEOUT,
     },
 };
 use std::{
@@ -80,7 +79,10 @@ pub(crate) struct TextAim {
 type Act = Aimed<Native, Text, TextAim>;
 
 impl Native {
-    pub(super) async fn send_text(&self, input: Input<Self, Text>) -> Sent {
+    pub(super) async fn send_text(&self, mut input: Input<Self, Text>) -> Sent {
+        // A field keeps a line break as one character. Inserting and looking
+        // for "\r\n" would miss text that landed and type it a second time.
+        input.action.text = normalize_newlines(&input.action.text);
         if input.desktop {
             return self.text_screen(input).await;
         }
@@ -434,20 +436,17 @@ fn type_in_front(
             skylight::focus_exact_window(pid, wid);
         }
     }
-    // Even now the surface is not ready for some tens of ms, and the first character would be lost.
+    // The first responder may still be changing after activation.
     if let Some(ptr) = element {
         ax_actions::ensure_ax_action_enabled_after_activation(pid, ptr, "type_text")?;
     }
     insert.focus()?;
-    if reports_focus_in_process(pid, element, insert.window_id) {
-        // The app announced its activation, and its main thread answers these
-        // reads, so AppKit is done moving the focus.
-        front.settle(Some(&|| {
-            app_counts_itself_active(pid)
-                && element.is_none_or(|ptr| ax_actions::element_has_keyboard_focus(pid, ptr))
-        }));
-    } else {
-        front.settle(None);
+    if let Some(window) = insert.window_id {
+        front.settle(
+            pid,
+            window,
+            aim.element.as_ref().and_then(|(field, _)| field.ax()),
+        );
     }
     insert.focus()?;
     if aim.forwards_keys {
@@ -777,7 +776,8 @@ pub(crate) fn window_focus_is_browser_chrome_field(pid: i32, window_id: u32) -> 
 /// typing rung must activate fully (see the browser branch of the rung).
 pub(crate) fn is_browser_pid(pid: i32) -> bool {
     let bundle_id = apps::bundle_id_for_pid(pid).unwrap_or_default();
-    bundle_id == "com.apple.Safari" || is_chromium_identity(&bundle_id)
+    cua_driver_core::browser::BrowserProduct::identify(&bundle_id).is_some()
+        || is_chromium_identity(&bundle_id)
 }
 
 /// Whether `pid` runs a Chromium renderer: a Chrome-family browser or an
@@ -831,15 +831,11 @@ pub(crate) fn post_unicode_keys(
 }
 
 pub(crate) fn is_chromium_identity(bundle_id: &str) -> bool {
-    bundle_id
-        .to_ascii_lowercase()
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .any(|token| {
-            matches!(
-                token,
-                "chrome" | "chromium" | "brave" | "edgemac" | "vivaldi" | "opera" | "thorium"
-            )
-        })
+    use cua_driver_core::browser::{BrowserClassification, BrowserProduct};
+    // Keep the broader renderer guard for vendor-specific Chromium bundles
+    // even when they aren't a recognized product for native tab inspection.
+    let browser = BrowserClassification::of(bundle_id, false, &[]);
+    browser.supports_cdp() && browser.product_kind != BrowserProduct::Electron
 }
 
 pub(super) const SELECTED_RANGE: &str = "AXSelectedTextRange";
@@ -891,10 +887,19 @@ fn type_keys_verified(
             .filter(|_| sent < total)
             .map(|wid| skylight::sibling_focus_refusal(pid, wid, started))
     };
+    insert.focus()?;
+    // Focusing can move the selection, so it is read now. A terminal's screen has its own rule.
+    let kept = before
+        .filter(|value| !terminal && value.contains(text))
+        .and_then(|value| {
+            let element = addressed_or_focused(pid, window_id, insert.element)?;
+            kept_value(value, unsafe { selected_range(*element) }?, text)
+        });
     // A long tail can still be queued after the posts, so poll until the whole text shows.
     let read_back = |web: &dyn Fn() -> bool| {
         await_typed_delivery(
             before,
+            kept.as_deref(),
             text,
             terminal,
             Instant::now() + DELIVERY_DRAIN_TIMEOUT,
@@ -903,7 +908,6 @@ fn type_keys_verified(
         )
     };
 
-    insert.focus()?;
     let (sent, batched) = send(text, insert.delay_ms)?;
     if let Some(error) = stopped(sent, insert.chars, sent > 0) {
         return Err(error.into());
@@ -971,14 +975,6 @@ impl Insert {
             || Ok(()),
         )
     }
-}
-
-/// Whether the app's own notices show when its field is ready. A page's focus lives in a renderer
-/// that follows later and says nothing.
-fn reports_focus_in_process(pid: i32, element: Option<usize>, window_id: Option<u32>) -> bool {
-    !is_browser_pid(pid)
-        && !is_chromium_embedder(pid)
-        && classify_target_web_area(pid, element, window_id) == WebAreaClassification::NonWebContent
 }
 
 /// The element an AX insert writes to, or `None` when only keys can deliver. Keys to a focus that
@@ -1059,9 +1055,11 @@ fn ax_insert(
 
     let err = unsafe { set_string_attr(element, "AXSelectedText", line) };
     let after = read("AXValue");
-    let selection_was_empty = selection.is_some_and(|(_, length)| length == 0);
+    let changes_value = selection.is_some_and(|range| {
+        range.1 == 0 || before.is_some_and(|value| kept_value(value, range, line).is_some())
+    });
     let progress = (err == kAXErrorSuccess)
-        .then(|| ax_insert_progress(before, after.as_deref(), line, selection_was_empty));
+        .then(|| ax_insert_progress(before, after.as_deref(), line, changes_value));
     let done = |verified, delivered_chars, notes: Vec<Cow<'static, str>>| {
         Ok(Some(Typed {
             element: Some(element_name.clone()),
@@ -1287,6 +1285,13 @@ fn replace_utf16_range(value: &str, location: usize, length: usize, body: &str) 
     let head = String::from_utf16(&units[..location]).ok()?;
     let tail = String::from_utf16(&units[end..]).ok()?;
     Some(format!("{head}{body}{tail}"))
+}
+
+/// What stays of `value` when `text` replaces the UTF-16 selection `(location, length)`. `None`
+/// when that leaves the value as it is, so a read-back can't tell, or the range is not in `value`.
+fn kept_value(value: &str, (location, length): (usize, usize), text: &str) -> Option<String> {
+    let typed = replace_utf16_range(value, location, length, text)?;
+    (typed != value).then(|| replace_utf16_range(value, location, length, ""))?
 }
 
 pub(crate) fn is_text_input_role(role: &str) -> bool {
@@ -1534,6 +1539,27 @@ mod tests {
         assert!(!untouched(Some("abc"), Some("f")));
         // A partial write cannot be ruled out.
         assert!(!untouched(None, Some("abc")) && !untouched(Some("abc"), None));
+    }
+
+    /// Equal text typed over a selection leaves the value as it was, so only then may an unchanged
+    /// value count as delivered.
+    #[test]
+    fn typing_keeps_the_value_around_the_selection() {
+        for (value, selection, text, kept) in [
+            ("say hello", (9, 0), "hello", Some("say hello")),
+            ("say hello", (0, 3), "hello", Some(" hello")),
+            ("say hello", (0, 9), "hello", Some("")),
+            ("say hello", (4, 5), "hello", None),
+            ("hello", (0, 5), "hello", None),
+            ("\u{1F600}hello", (0, 2), "hello", Some("hello")),
+            ("hello", (9, 0), "hello", None),
+        ] {
+            assert_eq!(
+                kept_value(value, selection, text).as_deref(),
+                kept,
+                "{text:?} over {selection:?} of {value:?}"
+            );
+        }
     }
 
     #[test]

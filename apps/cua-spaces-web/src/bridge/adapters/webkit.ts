@@ -37,6 +37,7 @@ import type {
   AgentStarted,
   ConnectionReport,
   ConnectResult,
+  DisconnectResult,
   PersistentAgent,
   SpaceAgentRun,
 } from "../contracts/agents";
@@ -713,7 +714,11 @@ export function createWebkitAdapter(win: HostWindow = globalThis.window as HostW
     },
     "spaces.delete": async ({ spaceId, removeOnly }) => {
       // `AppModel.delete(_:removeOnly:)`: only "Remove from List" sends it.
-      await request("spaces.delete", removeOnly ? { id: spaceId, removeOnly: true } : { id: spaceId });
+      const args = removeOnly ? { id: spaceId, removeOnly: true } : { id: spaceId };
+      // The Electron shell says how the delete ended to a page that waits (a cloud's teardown takes
+      // minutes: no timeout). The SwiftUI host only answers as it starts.
+      if (electron) await request("spaces.delete", { ...args, wait: true }, null);
+      else await request("spaces.delete", args);
       return "";
     },
     // The host marks each row deleting as it goes and answers once all are done.
@@ -870,7 +875,7 @@ export function createWebkitAdapter(win: HostWindow = globalThis.window as HostW
         await request("agents.connect", { agents, signIn, skills: skills ?? true, mcp: mcp ?? true, ...(driver ? { driver } : {}) }, null),
       ) as ConnectResult[],
     "agents.disconnect": ({ agents, signIn, skills, mcp }) =>
-      request<{ removed_sign_ins: string[] }>("agents.disconnect", {
+      request<DisconnectResult>("agents.disconnect", {
         agents,
         signIn,
         ...(skills === undefined ? {} : { skills }),

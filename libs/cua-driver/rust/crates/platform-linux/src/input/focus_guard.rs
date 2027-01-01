@@ -29,8 +29,8 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, InputFocus,
-    MapState, PropMode, Window, WindowClass,
+    AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, GetPropertyReply,
+    InputFocus, KeyButMask, MapState, PropMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -45,6 +45,7 @@ pub(super) struct Atoms {
     net_client_list_stacking: u32,
     pub(super) net_wm_pid: u32,
     net_wm_name: u32,
+    net_wm_state: u32,
 }
 
 pub struct X {
@@ -73,12 +74,14 @@ impl X {
         let stack = conn.intern_atom(false, b"_NET_CLIENT_LIST_STACKING")?;
         let pid = conn.intern_atom(false, b"_NET_WM_PID")?;
         let name = conn.intern_atom(false, b"_NET_WM_NAME")?;
+        let state = conn.intern_atom(false, b"_NET_WM_STATE")?;
         let atoms = Atoms {
             net_active_window: active.reply()?.atom,
             net_client_list: list.reply()?.atom,
             net_client_list_stacking: stack.reply()?.atom,
             net_wm_pid: pid.reply()?.atom,
             net_wm_name: name.reply()?.atom,
+            net_wm_state: state.reply()?.atom,
         };
         Ok(Self { conn, root, atoms })
     }
@@ -167,7 +170,7 @@ impl X {
     }
 
     pub(super) fn window_pid(&self, window: Window) -> Option<u32> {
-        self.first(window, self.atoms.net_wm_pid, AtomEnum::CARDINAL)
+        crate::x11::get_window_pid(&self.conn, window)
     }
 
     fn transient_for(&self, window: Window) -> Option<Window> {
@@ -303,7 +306,7 @@ impl X {
             .unwrap_or_default()
     }
 
-    /// `window` says it is a tooltip, notification or drag icon: mapped and
+    /// `window` is a tooltip, notification or drag icon: mapped and
     /// override-redirect, but it holds no grab.
     pub(super) fn passive_popup(&self, window: Window) -> bool {
         // Preserve the ATOM type check. A client with an ill-typed list
@@ -317,16 +320,43 @@ impl X {
         let queries = names.map(|n| self.conn.intern_atom(true, n));
         let [kind, tooltip, notice, drag] =
             queries.map(|c| c.ok()?.reply().ok().map(|r| r.atom).filter(|id| *id != 0));
-        let Some(kind) = kind else { return false };
+        let Some(kind) = kind else {
+            return self.is_drag_picture(window);
+        };
         let passive = [tooltip, notice, drag];
         self.conn
             .get_property(false, window, kind, AtomEnum::ATOM, 0, 8)
             .ok()
             .and_then(|c| c.reply().ok())
             .is_some_and(|r| {
+                if r.type_ == x11rb::NONE {
+                    return self.is_drag_picture(window);
+                }
                 r.value32()
                     .is_some_and(|mut v| v.any(|id| passive.contains(&Some(id))))
             })
+    }
+
+    /// GTK 4 states no type for the picture of what a drag carries. An XDND
+    /// source owns `XdndSelection` from before it shows that picture until the
+    /// drop is done, so an untyped popup of the same X client while a button
+    /// is down is the picture. Menus of such toolkits do state their type.
+    fn is_drag_picture(&self, window: Window) -> bool {
+        let source = || {
+            let atom = self.conn.intern_atom(true, b"XdndSelection").ok()?;
+            let atom = atom.reply().ok()?.atom;
+            if atom == x11rb::NONE {
+                return None;
+            }
+            let owner = self.conn.get_selection_owner(atom).ok()?;
+            let pointer = self.conn.query_pointer(self.root).ok()?;
+            let buttons = KeyButMask::BUTTON1 | KeyButMask::BUTTON2 | KeyButMask::BUTTON3;
+            let owner = owner.reply().ok()?.owner;
+            let held = pointer.reply().ok()?.mask.intersects(buttons);
+            (held && owner != x11rb::NONE).then_some(owner)
+        };
+        let ids = self.conn.setup().resource_id_mask;
+        source().is_some_and(|owner| super::foreground::same_x11_client(window, owner, ids))
     }
 
     /// Mapped override-redirect children of the root: menus, combo popups,
@@ -398,6 +428,70 @@ impl X {
         let _ = self.conn.flush();
     }
 
+    /// Pipeline the prior active window, core input focus, and the target's
+    /// minimized state in one round trip. Map a minimized target (ICCCM §4.1.4)
+    /// before requesting `_NET_ACTIVE_WINDOW`, then return `(prior, was_focused,
+    /// was_minimized)`.
+    pub(super) fn activate_for_bring_to_front(
+        &self,
+        target: Window,
+    ) -> (Option<Window>, bool, bool) {
+        let active = self.conn.get_property(
+            false,
+            self.root,
+            self.atoms.net_active_window,
+            AtomEnum::WINDOW,
+            0,
+            1,
+        );
+        let focus = self.conn.get_input_focus();
+        let was_minimized = self.is_minimized(target) == Some(true);
+        let prior = active
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| reply.value32()?.next())
+            .filter(|v| *v != 0);
+        let focused = focus
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.focus)
+            .filter(|&w| w > 1);
+        let active_matches = match prior {
+            Some(window) => window == target,
+            None => self.window_manager().is_none(),
+        };
+        let was_focused =
+            active_matches && focused.is_some_and(|window| self.is_within(window, target));
+        if was_minimized {
+            let _ = self.conn.map_window(target);
+        }
+        self.activate(target, prior.unwrap_or_default());
+        (prior, was_focused, was_minimized)
+    }
+
+    /// `IconicState` can also mean shaded or on another desktop, and Mutter
+    /// can keep minimized windows viewable. Use the WM's EWMH flags instead.
+    pub(super) fn is_minimized(&self, window: Window) -> Option<bool> {
+        let state = self
+            .conn
+            .get_property(
+                false,
+                window,
+                self.atoms.net_wm_state,
+                AtomEnum::ATOM,
+                0,
+                1024,
+            )
+            .ok()?;
+        let hidden = self.conn.intern_atom(true, b"_NET_WM_STATE_HIDDEN").ok()?;
+        let shaded = self.conn.intern_atom(true, b"_NET_WM_STATE_SHADED").ok()?;
+        minimized_from_net_wm_state(
+            &state.reply().ok()?,
+            hidden.reply().ok()?.atom,
+            shaded.reply().ok()?.atom,
+        )
+    }
+
     pub(super) fn set_focus(&self, window: Window, revert_to: InputFocus) {
         // BadWindow / BadMatch (destroyed or unmapped meanwhile) are expected
         // and swallowed: the verification loop decides what to do next.
@@ -409,6 +503,34 @@ impl X {
         }
         let _ = self.conn.flush();
     }
+}
+
+/// Mutter and Metacity can set HIDDEN for shading alone, so seeing both
+/// flags proves neither minimization nor restoration.
+fn classify_minimized(hidden: bool, shaded: bool) -> Option<bool> {
+    match (hidden, shaded) {
+        (true, true) => None,
+        (hidden, _) => Some(hidden),
+    }
+}
+
+fn minimized_from_net_wm_state(
+    reply: &GetPropertyReply,
+    hidden_atom: u32,
+    shaded_atom: u32,
+) -> Option<bool> {
+    if reply.type_ == x11rb::NONE {
+        return Some(false);
+    }
+    if reply.type_ != u32::from(AtomEnum::ATOM) {
+        return None;
+    }
+    let (mut hidden, mut shaded) = (false, false);
+    for atom in reply.value32()? {
+        hidden |= hidden_atom != x11rb::NONE && atom == hidden_atom;
+        shaded |= shaded_atom != x11rb::NONE && atom == shaded_atom;
+    }
+    classify_minimized(hidden, shaded)
 }
 
 /// X timestamps come from PropertyNotify. Checking the request is a
@@ -880,38 +1002,60 @@ fn resolve_managed_clients(
 mod own_dialog_tests {
     use super::*;
     use crate::input::handback::Owed;
-    use std::io::{BufRead, BufReader};
-    use std::process::{Command, Stdio};
+    use crate::test_env::Xvfb;
     use x11rb::protocol::xproto::ChangeWindowAttributesAux;
     use x11rb::wrapper::ConnectionExt as _;
 
-    struct Server(std::process::Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     fn set32(conn: &RustConnection, win: u32, name: &str, ty: AtomEnum, values: &[u32]) {
         let atom = crate::x11::get_atom(conn, name).unwrap();
         conn.change_property32(PropMode::REPLACE, win, atom, ty, values)
             .unwrap();
     }
+    /// The guard refuses background input when the owner it reads is not the
+    /// PID `list_windows` gave out.
+    #[test]
+    fn a_sandboxed_app_owns_its_windows_by_its_host_pid() {
+        // What the app calls itself in its PID namespace. Out here it is init.
+        const INNER: u32 = 1;
+        let host = std::process::id();
+        let server = Xvfb::start(&[]);
+        let (conn, screen) = RustConnection::connect(Some(&server.display)).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let window = |parent, popup: bool| {
+            let win = conn.generate_id().unwrap();
+            let (class, aux) = (WindowClass::INPUT_OUTPUT, CreateWindowAux::new());
+            let aux = aux.override_redirect(u32::from(popup));
+            conn.create_window(0, win, parent, 0, 0, 50, 50, 0, class, 0, &aux)
+                .unwrap();
+            if parent == root {
+                set32(&conn, win, "_NET_WM_PID", AtomEnum::CARDINAL, &[INNER]);
+            }
+            conn.map_window(win).unwrap().check().unwrap();
+            win
+        };
+        let main = window(root, false);
+        let focused_child = window(main, false);
+        let dialog = window(root, false);
+        let menu = window(root, true);
+        let parent = [main];
+        set32(&conn, dialog, "WM_TRANSIENT_FOR", AtomEnum::WINDOW, &parent);
+        conn.get_input_focus().unwrap().reply().unwrap();
+
+        let x = X::on(RustConnection::connect(Some(&server.display)).unwrap()).unwrap();
+        for win in [main, focused_child, dialog, menu] {
+            assert_eq!(x.owner(win.into()), Some(host));
+        }
+        assert!(x.own_dialog(host, dialog));
+        assert!(!x.own_dialog(INNER, dialog));
+        assert_eq!(x.popup_pid(menu.into()), Some(host));
+        assert_eq!(x.popup_info(menu.into()).unwrap().pid, Some(host));
+    }
+
     #[test]
     fn focus_restore_leaves_focus_on_a_dialog_the_app_opened() {
-        let mut server = Server(
-            Command::new("Xvfb")
-                .args(["-displayfd", "1", "-nolisten", "tcp"])
-                .stdout(Stdio::piped())
-                .spawn()
-                .expect("install xvfb to run focus tests"),
-        );
-        let mut number = String::new();
-        BufReader::new(server.0.stdout.take().unwrap())
-            .read_line(&mut number)
-            .unwrap();
-        let name = format!(":{}", number.trim());
-        let (conn, screen) = RustConnection::connect(Some(&name)).unwrap();
+        let server = Xvfb::start(Xvfb::TRUSTS_NET_WM_PID);
+        let name = &server.display;
+        let (conn, screen) = RustConnection::connect(Some(name)).unwrap();
         let root = conn.setup().roots[screen].root;
         let window = |pid, transient| {
             let win = conn.generate_id().unwrap();
@@ -962,7 +1106,7 @@ mod own_dialog_tests {
             .unwrap()
             .check()
             .unwrap();
-        let x = X::on(RustConnection::connect(Some(&name)).unwrap()).unwrap();
+        let x = X::on(RustConnection::connect(Some(name)).unwrap()).unwrap();
         assert!(x.own_dialog(4242, dialog));
         assert!(x.own_dialog(4242, typed));
         for win in [sibling, foreign, pidless] {
@@ -988,7 +1132,7 @@ mod own_dialog_tests {
         // SubstructureRedirect on the root, and the server releases a closed
         // client's selection when it gets to that disconnect, not when the
         // client drops it, so a second WM connection can get BadAccess.
-        let wm = std::sync::Arc::new(RustConnection::connect(Some(&name)).unwrap().0);
+        let wm = std::sync::Arc::new(RustConnection::connect(Some(name)).unwrap().0);
         wm.change_window_attributes(
             root,
             &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_REDIRECT),
@@ -1456,5 +1600,70 @@ mod grab_tests {
         ));
         // The request went through, but the core focus is still not there.
         assert!(!bounce_core_focus(&fake(None, 0), 0x42, InputFocus::PARENT));
+    }
+}
+
+#[cfg(test)]
+mod minimize_tests {
+    use super::*;
+
+    const HIDDEN: u32 = 100;
+    const SHADED: u32 = 101;
+    const OTHER: u32 = 102;
+
+    fn state(atoms: &[u32]) -> GetPropertyReply {
+        GetPropertyReply {
+            type_: AtomEnum::ATOM.into(),
+            format: 32,
+            value_len: atoms.len() as u32,
+            value: atoms.iter().flat_map(|atom| atom.to_ne_bytes()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_hidden_without_shading_proves_minimization() {
+        assert_eq!(classify_minimized(false, false), Some(false));
+        assert_eq!(classify_minimized(true, false), Some(true));
+        assert_eq!(classify_minimized(false, true), Some(false));
+        assert_eq!(classify_minimized(true, true), None);
+    }
+
+    #[test]
+    fn net_wm_state_distinguishes_minimization_across_window_managers() {
+        let read = |atoms: &[u32]| minimized_from_net_wm_state(&state(atoms), HIDDEN, SHADED);
+        assert_eq!(read(&[OTHER]), Some(false), "normal window");
+        assert_eq!(read(&[]), Some(false), "other desktop, even when Iconic");
+        // Openbox, Metacity and Xfwm4 unmap minimized clients. Mutter can
+        // leave them viewable. All four set HIDDEN.
+        assert_eq!(read(&[HIDDEN]), Some(true));
+        assert_eq!(read(&[OTHER, HIDDEN]), Some(true));
+        // Shaded on Openbox and Xfwm4, then on Mutter and Metacity.
+        assert_eq!(read(&[SHADED]), Some(false));
+        assert_eq!(read(&[SHADED, HIDDEN]), None);
+        assert_eq!(read(&[HIDDEN, OTHER, SHADED]), None);
+    }
+
+    #[test]
+    fn absent_state_is_empty_but_malformed_state_is_unknown() {
+        let read = |reply: &GetPropertyReply| minimized_from_net_wm_state(reply, HIDDEN, SHADED);
+        assert_eq!(read(&GetPropertyReply::default()), Some(false));
+        let mut wrong_type = state(&[HIDDEN]);
+        wrong_type.type_ = AtomEnum::CARDINAL.into();
+        assert_eq!(read(&wrong_type), None);
+        let mut wrong_format = state(&[HIDDEN]);
+        wrong_format.format = 8;
+        assert_eq!(read(&wrong_format), None);
+    }
+
+    #[test]
+    fn nonexistent_atoms_do_not_match_zero_entries() {
+        let none = x11rb::NONE;
+        let read = |atoms: &[u32], hidden, shaded| {
+            minimized_from_net_wm_state(&state(atoms), hidden, shaded)
+        };
+        assert_eq!(read(&[none], none, none), Some(false));
+        assert_eq!(read(&[none, SHADED], none, SHADED), Some(false));
+        assert_eq!(read(&[HIDDEN, none], HIDDEN, none), Some(true));
     }
 }

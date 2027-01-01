@@ -722,6 +722,7 @@ class Sandbox:
         _runtime_info: Optional[RuntimeInfo] = None,
         _ephemeral: Optional[bool] = None,
         _telemetry_enabled: bool = True,
+        _os_type: Optional[str] = None,
     ):
         self._transport = transport
         self.name = name
@@ -759,8 +760,9 @@ class Sandbox:
         """Older named-service helpers; prefer `service(name)`."""
         self.driver = Driver(transport)
         """Typed Cua Driver access (`cua-sandbox[driver]`)."""
-        _os = _runtime_info.environment if _runtime_info and _runtime_info.environment else "linux"
-        self.apps = Apps(transport, os_type=_os)
+        # The guest's OS: what the runtime said, else what was recorded at create.
+        self._os_type = getattr(_runtime_info, "environment", None) or _os_type
+        self.apps = Apps(transport, os_type=self._os_type)
         """Install and launch catalog applications (cua-spacesd)."""
 
     async def _connect(self) -> None:
@@ -870,6 +872,17 @@ class Sandbox:
         ms = None if timeout is None else int(timeout * 1000)
         return list(await handle.overlay(_overlay_specs(overlay), ms))
 
+    async def _guest_os(self) -> Optional[str]:
+        """The guest's OS, or ``None`` when unknown. A machine reached by URL has no
+        record of it, so its guest is asked; no other info depends on the guest."""
+        if self._os_type is None and self._direct_url is None:
+            return None
+        try:
+            return await self.apps._guest_os()
+        except Exception as error:  # noqa: BLE001 - info() works without a guest agent
+            logger.debug("The guest of %r did not say its OS: %s", self.name, error)
+            return None
+
     async def info(self) -> SandboxInfo:
         """Portable info: ``status`` (provisioning, starting, ready, stopped),
         ``location`` (local or direct), ``services`` (name -> guest port),
@@ -886,7 +899,7 @@ class Sandbox:
             name=self.name or record.name,
             status=phase,
             source=record.runtime_type,
-            os_type=getattr(self._runtime_info, "environment", None),
+            os_type=await self._guest_os(),
             id=record.id or self.id,
             location=record.location,
             services={k: v for k, v in dict(record.services).items() if v or k != "env"},
@@ -1600,6 +1613,7 @@ class Sandbox:
                 await _local_state_transport(name, sandbox_state.load(name) or state),
                 name=name,
                 _ephemeral=False,
+                _os_type=state.get("os_type"),
             )
             await sb._connect()
             return sb
@@ -1624,7 +1638,7 @@ class Sandbox:
             transport = _vm_transport(rt_info) or _env_transport(
                 rt_info, environment=state.get("os_type")
             )
-            sb = cls(transport, name=name, _ephemeral=False)
+            sb = cls(transport, name=name, _ephemeral=False, _os_type=state.get("os_type"))
             await sb._connect()
             return sb
         raise ValueError(f"Cannot resume sandbox '{name}': unknown runtime_type '{runtime_type}'")
@@ -1819,7 +1833,13 @@ class Sandbox:
                     transport = ADBTransport(serial=adb_serial, sdk_root=sdk_root)
             else:
                 transport = await _local_state_transport(name, state)
-            sb = cls(transport, name=name, _ephemeral=False, _telemetry_enabled=telemetry_enabled)
+            sb = cls(
+                transport,
+                name=name,
+                _ephemeral=False,
+                _telemetry_enabled=telemetry_enabled,
+                _os_type=state.get("os_type"),
+            )
             await sb._connect()
             _record_sandbox_create(sb, image=None, local=local, ephemeral=False, t_start=_t_start)
             return sb
@@ -1956,50 +1976,11 @@ class Sandbox:
                 if hasattr(runtime, "_sdk") and runtime._sdk:
                     sdk_root = str(runtime._sdk)
                 transport = ADBTransport(serial=adb_serial, sdk_root=sdk_root)
-        elif rt_info.agent_type == "osworld":
-            from cua_sandbox.transport.osworld import OSWorldTransport
-
-            transport = OSWorldTransport(
-                f"http://{rt_info.host}:{rt_info.api_port}",
-            )
-        elif rt_info.vnc_port and rt_info.ssh_port:
-            from cua_sandbox.transport.vncssh import VNCSSHTransport
-
-            await runtime.is_ready(rt_info)
-            transport = VNCSSHTransport(
-                ssh_host=rt_info.host,
-                ssh_port=rt_info.ssh_port,
-                ssh_username=rt_info.ssh_username or "admin",
-                ssh_password=rt_info.ssh_password or "admin",
-                ssh_key_filename=rt_info.ssh_key_filename,
-                ssh_host_key_file=rt_info.ssh_host_key_file,
-                vnc_host=rt_info.vnc_host or rt_info.host,
-                vnc_port=rt_info.vnc_port,
-                vnc_password=rt_info.vnc_password,
-                environment=rt_info.environment or image.os_type,
-            )
-        elif rt_info.native is None and not rt_info.api_port and rt_info.vnc_port:
-            # VNC-only: a VM with no guest agent port at all.
-            from cua_sandbox.transport.vnc import VNCTransport
-
-            transport = VNCTransport(
-                host=rt_info.vnc_host or rt_info.host,
-                port=rt_info.vnc_port,
-                password=rt_info.vnc_password,
-                environment=rt_info.environment or image.os_type,
-            )
-        elif rt_info.native is None and rt_info.qmp_port and rt_info.environment:
-            # QMP-driven VM (use_qmp_transport / Android-x86): agentless.
-            from cua_sandbox.transport.qmp import QMPTransport
-
-            transport = QMPTransport(
-                qmp_host=rt_info.host,
-                qmp_port=rt_info.qmp_port,
-                environment=rt_info.environment or image.os_type,
-            )
         else:
+            if rt_info.vnc_port and rt_info.ssh_port:
+                await runtime.is_ready(rt_info)
             # cua-spacesd when the image has it; QMP/VNC otherwise.
-            transport = _env_transport(
+            transport = _vm_transport(rt_info, os_type=image.os_type) or _env_transport(
                 rt_info, environment=rt_info.environment or image.os_type, token=token
             )
         # Write persistent state for local (non-ephemeral) sandboxes. Runtimes
@@ -2044,6 +2025,14 @@ class Sandbox:
                 exposed_ports=rt_info.exposed_ports,
                 owned_files=getattr(runtime, "_owned_files", {}).get(name),
                 arch=getattr(runtime, "arch", None),
+                environment=rt_info.environment,
+                ssh_port=rt_info.ssh_port,
+                ssh_username=rt_info.ssh_username,
+                ssh_password=rt_info.ssh_password,
+                ssh_key_filename=rt_info.ssh_key_filename,
+                ssh_host_key_file=rt_info.ssh_host_key_file,
+                vnc_host=rt_info.vnc_host,
+                vnc_password=rt_info.vnc_password,
                 status="running",
             )
 
@@ -2055,6 +2044,7 @@ class Sandbox:
             _runtime_info=rt_info,
             _ephemeral=ephemeral,
             _telemetry_enabled=telemetry_enabled,
+            _os_type=image.os_type,
         )
         sb._image_info_fallback = getattr(image, "_resolved", None)
         try:
@@ -2370,14 +2360,44 @@ def _env_transport(
     )
 
 
-def _vm_transport(rt_info: "RuntimeInfo") -> Optional[Transport]:
-    """The transport of a VM that is not driven through cua-spacesd (an OSWorld
-    guest, or QMP when ``environment`` is set), else ``None``."""
+def _vm_transport(rt_info: "RuntimeInfo", *, os_type: Optional[str] = None) -> Optional[Transport]:
+    """The transport of a VM that is not driven through cua-spacesd, else ``None``:
+    an OSWorld guest, SSH with VNC (Tart), VNC alone, or QMP when ``environment``
+    is set."""
     if rt_info.agent_type == "osworld":
         from cua_sandbox.transport.osworld import OSWorldTransport
 
         return OSWorldTransport(f"http://{rt_info.host}:{rt_info.api_port}")
+    environment = rt_info.environment or os_type or "linux"
+    if rt_info.vnc_port and rt_info.ssh_port:
+        from cua_sandbox.transport.vncssh import VNCSSHTransport
+
+        return VNCSSHTransport(
+            ssh_host=rt_info.host,
+            ssh_port=rt_info.ssh_port,
+            ssh_username=rt_info.ssh_username or "admin",
+            ssh_password=rt_info.ssh_password or "admin",
+            ssh_key_filename=rt_info.ssh_key_filename,
+            ssh_host_key_file=rt_info.ssh_host_key_file,
+            vnc_host=rt_info.vnc_host or rt_info.host,
+            vnc_port=rt_info.vnc_port,
+            vnc_password=rt_info.vnc_password,
+            environment=environment,
+        )
+    if rt_info.native is not None:
+        return None
+    if rt_info.vnc_port and not rt_info.api_port:
+        # VNC-only: a VM with no guest agent port at all.
+        from cua_sandbox.transport.vnc import VNCTransport
+
+        return VNCTransport(
+            host=rt_info.vnc_host or rt_info.host,
+            port=rt_info.vnc_port,
+            password=rt_info.vnc_password,
+            environment=environment,
+        )
     if rt_info.qmp_port and rt_info.environment:
+        # QMP-driven VM (use_qmp_transport / Android-x86): agentless.
         from cua_sandbox.transport.qmp import QMPTransport
 
         return QMPTransport(
@@ -2405,10 +2425,17 @@ async def _local_state_transport(name: str, state: dict) -> Transport:
             vnc_port=state.get("vnc_port"),
             qmp_port=state.get("qmp_port"),
             name=name,
-            environment=state.get("os_type") if use_qmp else None,
+            environment=state.get("environment") or (state.get("os_type") if use_qmp else None),
             agent_type=image.get("agent_type") if isinstance(image, dict) else None,
+            ssh_port=state.get("ssh_port"),
+            ssh_username=state.get("ssh_username"),
+            ssh_password=state.get("ssh_password"),
+            ssh_key_filename=state.get("ssh_key_filename"),
+            ssh_host_key_file=state.get("ssh_host_key_file"),
+            vnc_host=state.get("vnc_host"),
+            vnc_password=state.get("vnc_password"),
         )
-        transport = _vm_transport(rt_info)
+        transport = _vm_transport(rt_info, os_type=state.get("os_type"))
         if transport is not None:
             return transport
     return _env_transport(rt_info, environment=state.get("os_type"))

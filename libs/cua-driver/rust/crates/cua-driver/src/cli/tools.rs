@@ -101,12 +101,18 @@ pub(super) fn tool_request(tool: &str, args: Value) -> DaemonRequest {
     }
 }
 
-/// A tool's JSON arguments, from the positional word or else piped stdin. A
-/// word that is not JSON exits instead of falling back to stdin, which would
-/// surface later as a misleading missing-field error.
+/// A tool's JSON arguments, from the positional word or else piped stdin.
+/// Input that is not JSON exits: the call would otherwise run without the
+/// arguments the caller gave.
 fn json_argument(word: Option<&str>, tool: &str) -> Option<Value> {
     let Some(word) = word else {
-        return read_stdin_json();
+        return read_stdin_json().unwrap_or_else(|error| {
+            eprintln!(
+                "error: the JSON arguments on stdin for 'cua-driver call {tool}' could not be \
+                 read, so the tool was not run: {error}"
+            );
+            exit(2);
+        });
     };
     match serde_json::from_str(word) {
         Ok(value) => Some(value),
@@ -245,35 +251,45 @@ pub fn call(call: CallArgs) {
         return;
     };
 
-    let mut image = None;
-    for item in result["content"].as_array().into_iter().flatten() {
-        let Some(data) = item["data"].as_str().filter(|_| item["type"] == "image") else {
-            continue;
-        };
-        match &call.screenshot_out_file {
-            Some(path) => write_screenshot(path, data),
-            None => image = Some((data, item["mimeType"].as_str().unwrap_or("image/png"))),
-        }
-    }
-    if let Some(out) = render_call_stdout(&result, image, call.text) {
+    let image = first_image(&result);
+    let out_file = call.screenshot_out_file.as_deref();
+    let unsaved = out_file.and_then(|path| save_screenshot(path, image).err());
+    let inline = image.filter(|_| out_file.is_none());
+    if let Some(out) = render_call_stdout(&result, inline, call.text) {
         println!("{out}");
     }
-    if result["isError"] == true {
+    let failed = result["isError"] == true;
+    // A failed tool already says why it has no image.
+    let unsaved = unsaved.filter(|_| !failed || image.is_some());
+    if let Some(reason) = &unsaved {
+        // The caller must not mistake this for a tool that did not run.
+        eprintln!(
+            "--screenshot-out-file: '{tool}' ran, but its screenshot was not saved: {reason}"
+        );
+    }
+    if failed || unsaved.is_some() {
         exit(1);
     }
 }
 
-fn write_screenshot(path: &std::path::Path, base64: &str) {
-    let shown = path.display();
+/// The `(base64, mime)` of the first image block in a tool result.
+fn first_image(result: &Value) -> Option<(&str, &str)> {
+    let mut content = result["content"].as_array()?.iter();
+    content.find_map(|item| {
+        let data = item["data"].as_str().filter(|_| item["type"] == "image")?;
+        Some((data, item["mimeType"].as_str().unwrap_or("image/png")))
+    })
+}
+
+/// Write `image` to `path`, or say why the file does not hold it.
+fn save_screenshot(path: &std::path::Path, image: Option<(&str, &str)>) -> Result<(), String> {
     use base64::Engine as _;
-    match base64::engine::general_purpose::STANDARD.decode(base64) {
-        Ok(bytes) => {
-            if let Err(error) = std::fs::write(path, bytes) {
-                eprintln!("--screenshot-out-file: failed to write {shown}: {error}");
-            }
-        }
-        Err(error) => eprintln!("--screenshot-out-file: base64 decode failed: {error}"),
-    }
+    let (data, _) = image.ok_or("the result has no image")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|error| format!("the image is not valid base64: {error}"))?;
+    std::fs::write(path, bytes)
+        .map_err(|error| format!("could not write {}: {error}", path.display()))
 }
 
 /// What `call` prints for one tool result: `structuredContent` as JSON with
@@ -301,29 +317,29 @@ fn render_call_stdout(
     Some(format!("{structured:#}"))
 }
 
-/// Read JSON from stdin when stdin is a pipe (non-interactive). Returns `None`
-/// when stdin is a terminal or the input isn't valid JSON.
-/// Matches Swift's "If omitted, reads from stdin when stdin is a pipe."
-///
-/// Strips a leading UTF-8 BOM (`U+FEFF`, bytes `EF BB BF`) before parsing.
-/// Without this, payloads written via PowerShell 5.1's
-/// `Set-Content -Encoding utf8` (which silently prepends a BOM) parse as
-/// invalid JSON and the call falls through to default-args, producing
-/// confusing "Missing required integer field" errors despite the caller
-/// having sent a valid-looking payload. See the 2026-05-23 dogfood journal.
-fn read_stdin_json() -> Option<serde_json::Value> {
+/// The JSON piped on stdin. `None` when stdin is a terminal or holds nothing,
+/// which both mean a call without arguments.
+fn read_stdin_json() -> Result<Option<Value>, String> {
     use std::io::{self, IsTerminal, Read};
     let stdin = io::stdin();
     if stdin.is_terminal() {
-        return None;
+        return Ok(None);
     }
-    let mut buf = String::new();
-    stdin.lock().read_to_string(&mut buf).ok()?;
-    let trimmed = buf.trim();
-    // U+FEFF is one character (3 bytes UTF-8) — `str::strip_prefix` matches by
-    // chars, so a single `'\u{feff}'` is the right comparand.
-    let stripped = trimmed.strip_prefix('\u{feff}').unwrap_or(trimmed);
-    serde_json::from_str(stripped).ok()
+    let mut input = Vec::new();
+    stdin
+        .lock()
+        .read_to_end(&mut input)
+        .map_err(|error| error.to_string())?;
+    let text = std::str::from_utf8(&input).map_err(|_| "it is not UTF-8 text".to_owned())?;
+    // PowerShell 5.1's `Set-Content -Encoding utf8` prepends a byte order mark.
+    let text = text.trim();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(text)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 fn first_sentence(text: &str) -> String {
@@ -385,6 +401,33 @@ mod tests {
             printed(with_image),
             json!({"x": 1, "screenshot_png_b64": "QUJD", "screenshot_mime_type": "image/png"})
         );
+    }
+
+    #[test]
+    fn a_screenshot_is_saved_or_the_reason_it_was_not_is_returned() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shot.png");
+        let image = |data: &str| json!({"type": "image", "data": data, "mimeType": "image/png"});
+        let text = json!({"type": "text", "text": "done"});
+        let save = |path: &std::path::Path, content: Value| {
+            save_screenshot(path, first_image(&json!({ "content": content })))
+        };
+
+        // The option is documented to write the first image.
+        save(&path, json!([text, image("Zmlyc3Q="), image("c2Vjb25k")])).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+
+        let missing = directory.path().join("missing").join("shot.png");
+        let error = save(&missing, json!([image("Zmlyc3Q=")])).unwrap_err();
+        assert!(error.contains("could not write"), "{error}");
+        assert!(error.contains("shot.png"), "{error}");
+
+        let error = save(&path, json!([image("not base64!")])).unwrap_err();
+        assert!(error.contains("not valid base64"), "{error}");
+        let error = save(&path, json!([text])).unwrap_err();
+        assert_eq!(error, "the result has no image");
+        // A failed save leaves the earlier file as it was.
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
     }
 
     /// #4802: `call` does not start a daemon. Its hint names a start that

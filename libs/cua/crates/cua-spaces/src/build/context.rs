@@ -9,6 +9,7 @@
 //! else inside `dest`; symlinks are copied as symlinks; `ADD` unpacks a local
 //! tar archive into `dest`.
 
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -65,25 +66,33 @@ impl CopyEntry {
 }
 
 /// Patterns of `<context>/.dockerignore`, as Docker reads them.
-pub(super) struct DockerIgnore(Option<Gitignore>);
+#[derive(Default)]
+pub(super) struct DockerIgnore {
+    patterns: Option<Gitignore>,
+    /// The parts of each `!` pattern, between its slashes.
+    again: Vec<Vec<String>>,
+}
 
 impl DockerIgnore {
     /// An error when the file is there but can't be read or understood:
     /// going on would copy what it keeps out (keys, `.env`) into the image.
     pub fn load(context: &Path) -> Result<Self> {
         match std::fs::read_to_string(context.join(".dockerignore")) {
-            Ok(text) => Ok(Self(Self::parse(context, &text)?)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self(None)),
+            Ok(text) => Self::parse(context, &text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(Error::invalid(format!(".dockerignore can't be read: {e}"))),
         }
     }
 
-    pub fn parse(context: &Path, text: &str) -> Result<Option<Gitignore>> {
+    fn parse(context: &Path, text: &str) -> Result<Self> {
         let bad = |line: &str, e: ignore::Error| {
             Error::invalid(format!(".dockerignore: {line:?} is not a pattern: {e}"))
         };
         let mut b = GitignoreBuilder::new(context);
         let mut any = false;
+        let mut again = Vec::new();
+        // A UTF-8 BOM some editors write is not part of the first pattern.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -102,22 +111,47 @@ impl DockerIgnore {
             let line = format!("{}/{pat}", if neg { "!" } else { "" });
             b.add_line(None, &line).map_err(|e| bad(raw, e))?;
             any = true;
+            if neg {
+                let parts = pat.split('/').filter(|p| !p.is_empty());
+                again.push(parts.map(str::to_string).collect());
+            }
         }
         if !any {
-            return Ok(None);
+            return Ok(Self::default());
         }
-        b.build().map(Some).map_err(|e| bad("the file", e))
+        let patterns = b.build().map_err(|e| bad("the file", e))?;
+        Ok(Self {
+            patterns: Some(patterns),
+            again,
+        })
     }
 
     /// Whether `rel` (a context-relative path) is excluded, itself or by
     /// an excluded parent directory.
     pub fn excludes(&self, context: &Path, rel: &str, is_dir: bool) -> bool {
-        match &self.0 {
+        match &self.patterns {
             Some(g) => g
                 .matched_path_or_any_parents(context.join(rel), is_dir)
                 .is_ignore(),
             None => false,
         }
+    }
+
+    /// Whether a `!` pattern may name something below the directory `rel`.
+    /// Only then is an excluded one looked into: it may be huge
+    /// (`node_modules`) or not readable.
+    fn includes_below(&self, rel: &str) -> bool {
+        self.again.iter().any(|pattern| {
+            let mut parts = pattern.iter();
+            for name in rel.split('/') {
+                match parts.next().map(String::as_str) {
+                    Some("**") => return true,
+                    Some(part) if part == name || part.contains(['*', '?', '[', '{', '\\']) => {}
+                    _ => return false,
+                }
+            }
+            parts.next().is_some()
+        })
     }
 }
 
@@ -182,7 +216,9 @@ fn has_glob(s: &str) -> bool {
     s.contains(['*', '?', '['])
 }
 
-/// The context's paths under `rel` (itself first), not following symlinks.
+/// The context's paths under `rel`, a directory before what it holds, not
+/// following symlinks. An excluded directory is there only for what a `!`
+/// pattern includes again under it.
 fn walk(context: &Path, rel: &str, ignore: &DockerIgnore, out: &mut Vec<String>) -> Result<()> {
     let abs = if rel.is_empty() {
         context.to_path_buf()
@@ -202,9 +238,11 @@ fn walk(context: &Path, rel: &str, ignore: &DockerIgnore, out: &mut Vec<String>)
         };
         let ft = e.file_type()?;
         let is_dir = ft.is_dir();
-        if ignore.excludes(context, &child, is_dir) {
+        let excluded = ignore.excludes(context, &child, is_dir);
+        if excluded && !(is_dir && ignore.includes_below(&child)) {
             continue;
         }
+        let at = out.len();
         out.push(child.clone());
         if out.len() > MAX_COPY_ENTRIES {
             return Err(Error::invalid(format!(
@@ -213,6 +251,9 @@ fn walk(context: &Path, rel: &str, ignore: &DockerIgnore, out: &mut Vec<String>)
         }
         if is_dir {
             walk(context, &child, ignore, out)?;
+            if excluded && out.len() == at + 1 {
+                out.pop();
+            }
         }
     }
     Ok(())
@@ -326,7 +367,15 @@ pub(super) fn plan_copy(
             let abs = context.join(&rel);
             let exists = std::fs::symlink_metadata(&abs).is_ok();
             let is_dir = abs.is_dir();
-            if !exists || (!rel.is_empty() && ignore.excludes(context, &rel, is_dir)) {
+            let excluded = !rel.is_empty() && ignore.excludes(context, &rel, is_dir) && {
+                let mut below = Vec::new();
+                if is_dir && ignore.includes_below(&rel) {
+                    within_context(context, &abs, src)?;
+                    walk(context, &rel, &ignore, &mut below)?;
+                }
+                below.is_empty()
+            };
+            if !exists || excluded {
                 return Err(Error::invalid(format!(
                     "{verb} {src:?}: not found in the build context (or excluded by .dockerignore)"
                 )));
@@ -360,8 +409,9 @@ pub(super) fn plan_copy(
             }
         } else if unpack && is_archive(rel) && meta.is_file() {
             let (sha256, size) = file_sha(&abs)?;
+            let dir = join_dest(dest, "");
             out.push(CopyEntry {
-                dest: join_dest(dest, ""),
+                dest: if dir.is_empty() { "/".into() } else { dir },
                 mode: 0o755,
                 kind: EntryKind::Archive {
                     host: abs,
@@ -402,18 +452,49 @@ pub(super) fn plan_copy(
     Ok(keep)
 }
 
-/// The entries as a tar stream rooted at `/` (paths without the leading
-/// slash, owned by root, parents created by the extraction), plus the list
-/// of paths to `chown` / `chmod` (NUL-separated). `Archive` entries are not
-/// included (they travel as their own file).
-pub(super) fn pack(entries: &[CopyEntry]) -> Result<(Vec<u8>, Vec<u8>)> {
+/// What [`pack`] makes of a `COPY`. The path lists are NUL-separated, a
+/// directory with a `/` at its end: only the image knows which directories it
+/// already has, and those keep their owner and mode.
+pub(super) struct Packed {
+    /// A tar stream rooted at `/` (paths without the leading slash, owned by
+    /// root, parents created by the extraction).
+    pub tar: Vec<u8>,
+    /// What `--chown` applies to: the entries and the parents they need.
+    pub owned: Vec<u8>,
+    /// What `--chmod` applies to: the entries. A parent the extraction
+    /// creates is no copy of anything and stays traversable.
+    pub moded: Vec<u8>,
+    /// The entries with `setuid` or `setgid` bits and their original mode, as
+    /// `<octal>\0<path>\0` pairs: Linux `chown` strips those bits from a
+    /// regular file, so `COPY --chown` has to set them back after the chown
+    /// and before any `--chmod` (which is the user's last word).
+    pub setid: Vec<u8>,
+}
+
+/// Packs `entries`. `Archive` entries are not included (they travel as their
+/// own file).
+pub(super) fn pack(entries: &[CopyEntry]) -> Result<Packed> {
     let mut tar = tar::Builder::new(Vec::new());
     tar.mode(tar::HeaderMode::Deterministic);
-    let mut paths = Vec::new();
+    let mut moded = Vec::new();
+    let mut setid = Vec::new();
+    let mut parents = BTreeSet::new();
     for e in entries {
         let name = e.dest.trim_start_matches('/');
         if name.is_empty() {
             continue;
+        }
+        // Only regular files need the restore. On Linux, root `chown`
+        // clears `S_ISUID`/`S_ISGID` on regular files; a directory's
+        // setgid is left alone. And (unlike `owned` and `moded`) `setid`
+        // runs without the existing-directories filter, so a chmod on a
+        // directory entry could rewrite a directory the image already
+        // has.
+        if matches!(e.kind, EntryKind::File { .. }) && e.mode & 0o6000 != 0 {
+            setid.extend_from_slice(format!("{:o}", e.mode & 0o7777).as_bytes());
+            setid.push(0);
+            setid.extend_from_slice(e.dest.as_bytes());
+            setid.push(0);
         }
         match &e.kind {
             EntryKind::Dir => {
@@ -455,10 +536,36 @@ pub(super) fn pack(entries: &[CopyEntry]) -> Result<(Vec<u8>, Vec<u8>)> {
             }
             EntryKind::Archive { .. } => continue,
         }
-        paths.extend_from_slice(e.dest.as_bytes());
-        paths.push(0);
+        moded.extend_from_slice(e.dest.as_bytes());
+        if matches!(e.kind, EntryKind::Dir) {
+            moded.push(b'/');
+        }
+        moded.push(0);
+        let mut path = e.dest.as_str();
+        while let Some((parent, _)) = path.rsplit_once('/')
+            && !parent.is_empty()
+            && parents.insert(parent)
+        {
+            path = parent;
+        }
     }
-    Ok((tar.into_inner()?, paths))
+    for e in entries {
+        if matches!(e.kind, EntryKind::Dir) {
+            parents.remove(e.dest.as_str());
+        }
+    }
+    let mut owned = Vec::new();
+    for p in parents {
+        owned.extend_from_slice(p.as_bytes());
+        owned.extend_from_slice(b"/\0");
+    }
+    owned.extend_from_slice(&moded);
+    Ok(Packed {
+        tar: tar.into_inner()?,
+        owned,
+        moded,
+        setid,
+    })
 }
 
 #[cfg(test)]
@@ -556,6 +663,50 @@ mod tests {
         );
     }
 
+    /// `*` and then what to keep, the usual way to write an allow list.
+    #[test]
+    fn dockerignore_includes_again_below_an_excluded_directory() {
+        let d = tree();
+        let ignore = |text: &str| std::fs::write(d.path().join(".dockerignore"), text).unwrap();
+        let copy = |src: &str| plan_copy(Some(d.path()), &[src.into()], "/w/", false);
+        ignore("*\n!app/lib/util.py\n!docs/*.md\n");
+        let kept = [
+            "/w",
+            "/w/app",
+            "/w/app/lib",
+            "/w/app/lib/util.py",
+            "/w/docs",
+            "/w/docs/a.md",
+        ];
+        assert_eq!(dests(&copy(".").unwrap()), kept);
+        assert_eq!(dests(&copy("docs/*.md").unwrap()), ["/w/a.md"]);
+        assert_eq!(
+            dests(&copy("app").unwrap()),
+            ["/w", "/w/lib", "/w/lib/util.py"]
+        );
+        assert!(copy("app/main.py").is_err());
+        assert!(copy("docs/sub").is_err());
+        // The last pattern that matches decides.
+        ignore("app\n!app/lib\napp/lib/util.py\n");
+        let got = dests(&copy(".").unwrap());
+        assert!(!got.iter().any(|p| p.ends_with(".py")), "{got:?}");
+        assert!(got.contains(&"/w/app/lib".to_string()), "{got:?}");
+    }
+
+    /// An excluded directory is not looked into without need.
+    #[test]
+    fn only_a_pattern_for_something_below_opens_an_excluded_directory() {
+        let d = tree();
+        let ignore = DockerIgnore::parse(d.path(), "*\n!a.md\n!app/*/x\n!**/y/z\n!docs/").unwrap();
+        assert!(ignore.includes_below("app"));
+        assert!(ignore.includes_below("app/lib"));
+        assert!(ignore.includes_below("docs"), "`**` is any folder");
+        let ignore = DockerIgnore::parse(d.path(), "*\n!a.md\n!app/*/x\n!docs/").unwrap();
+        for dir in ["a.md", "docs", "docs/sub", "node_modules", "app/lib/x"] {
+            assert!(!ignore.includes_below(dir), "{dir}");
+        }
+    }
+
     /// What a `.dockerignore` keeps out never gets in because the file could
     /// not be read or a line of it was not understood.
     #[test]
@@ -569,6 +720,23 @@ mod tests {
         }
         std::fs::remove_file(&file).unwrap();
         assert!(plan_copy(Some(d.path()), &[".".into()], "/w", false).is_ok());
+    }
+
+    /// Some editors on Windows start a file with a UTF-8 byte order mark. The
+    /// first pattern counts all the same.
+    #[test]
+    fn a_dockerignore_with_a_byte_order_mark_keeps_its_first_pattern() {
+        let d = tree();
+        let file = d.path().join(".dockerignore");
+        std::fs::write(&file, "\u{feff}hello.txt\r\napp/lib\r\n").unwrap();
+        let got = dests(&plan_copy(Some(d.path()), &[".".into()], "/w", false).unwrap());
+        assert!(!got.contains(&"/w/hello.txt".to_string()), "{got:?}");
+        assert!(!got.contains(&"/w/app/lib/util.py".to_string()), "{got:?}");
+        assert!(got.contains(&"/w/app/main.py".to_string()), "{got:?}");
+        // The same for a first line that includes again.
+        std::fs::write(&file, "\u{feff}!app/main.py\n").unwrap();
+        let ignore = DockerIgnore::load(d.path()).unwrap();
+        assert!(ignore.includes_below("app"));
     }
 
     #[test]
@@ -597,6 +765,9 @@ mod tests {
         std::fs::write(d.path().join("x.tar.gz"), b"not really").unwrap();
         let e = plan_copy(Some(d.path()), &["x.tar.gz".into()], "/opt/x", true).unwrap();
         assert!(matches!(e[0].kind, EntryKind::Archive { .. }));
+        assert_eq!(e[0].dest, "/opt/x");
+        let e = plan_copy(Some(d.path()), &["x.tar.gz".into()], "/", true).unwrap();
+        assert_eq!(e[0].dest, "/");
         // COPY never unpacks.
         let e = plan_copy(Some(d.path()), &["x.tar.gz".into()], "/opt/x/", false).unwrap();
         assert!(matches!(e[0].kind, EntryKind::File { .. }));
@@ -606,8 +777,8 @@ mod tests {
     fn packs_a_rooted_tar_owned_by_root() {
         let d = tree();
         let e = plan_copy(Some(d.path()), &["app".into()], "/opt/app", false).unwrap();
-        let (tarball, paths) = pack(&e).unwrap();
-        let mut ar = tar::Archive::new(&tarball[..]);
+        let packed = pack(&e).unwrap();
+        let mut ar = tar::Archive::new(&packed.tar[..]);
         let names: Vec<String> = ar
             .entries()
             .unwrap()
@@ -615,12 +786,31 @@ mod tests {
             .collect();
         assert!(names.contains(&"opt/app/main.py".to_string()), "{names:?}");
         assert!(names.contains(&"opt/app/lib/".to_string()), "{names:?}");
-        let mut ar = tar::Archive::new(&tarball[..]);
+        let mut ar = tar::Archive::new(&packed.tar[..]);
         for e in ar.entries().unwrap() {
             let e = e.unwrap();
             assert_eq!(e.header().uid().unwrap(), 0);
         }
-        assert!(paths.starts_with(b"/opt/app\0"));
+        assert!(packed.moded.starts_with(b"/opt/app/\0"));
+    }
+
+    #[test]
+    fn lists_directories_apart_and_parents_only_for_the_owner() {
+        let d = tree();
+        let src = ["app".into(), "hello.txt".into()];
+        let e = plan_copy(Some(d.path()), &src, "/opt/x/app/", false).unwrap();
+        let packed = pack(&e).unwrap();
+        let list = |l: &[u8]| -> Vec<String> {
+            let text = String::from_utf8(l.to_vec()).unwrap();
+            text.split_terminator('\0').map(String::from).collect()
+        };
+        let moded = list(&packed.moded);
+        assert_eq!(moded[0], "/opt/x/app/");
+        assert!(moded.contains(&"/opt/x/app/lib/".to_string()), "{moded:?}");
+        assert!(moded.contains(&"/opt/x/app/hello.txt".to_string()));
+        let owned = list(&packed.owned);
+        assert_eq!(owned[..2], ["/opt/", "/opt/x/"]);
+        assert_eq!(owned[2..], moded);
     }
 
     #[cfg(unix)]
@@ -656,6 +846,52 @@ mod tests {
         std::os::unix::fs::symlink("app", d.path().join("in")).unwrap();
         let e = plan_copy(Some(d.path()), &["in/main.py".into()], "/w/", false).unwrap();
         assert_eq!(dests(&e), ["/w/main.py"]);
+    }
+
+    /// `setid` restoration is a regular-file thing. A directory with
+    /// `setgid` such as `0o2755` (common on shared or macOS contexts) must
+    /// not be in the list: Linux `chown` leaves a directory's setgid alone,
+    /// and the list runs without the existing-directories filter, so a
+    /// chmod on a directory that lands on one the image has (`/opt`) would
+    /// rewrite its mode.
+    #[cfg(unix)]
+    #[test]
+    fn setid_covers_regular_files_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("tool"), "").unwrap();
+        std::fs::set_permissions(
+            d.path().join("tool"),
+            std::fs::Permissions::from_mode(0o4755),
+        )
+        .unwrap();
+        std::fs::create_dir(d.path().join("shared")).unwrap();
+        std::fs::set_permissions(
+            d.path().join("shared"),
+            std::fs::Permissions::from_mode(0o2755),
+        )
+        .unwrap();
+        std::fs::write(d.path().join("shared/inside"), "").unwrap();
+        let e = plan_copy(Some(d.path()), &[".".into()], "/opt", false).unwrap();
+        let packed = pack(&e).unwrap();
+        let list: Vec<String> = String::from_utf8(packed.setid)
+            .unwrap()
+            .split_terminator('\0')
+            .map(String::from)
+            .collect();
+        assert!(
+            list.windows(2)
+                .any(|w| w[0] == "4755" && w[1] == "/opt/tool"),
+            "expected the setuid file in setid: {list:?}"
+        );
+        assert!(
+            !list.iter().any(|s| s == "/opt/shared"),
+            "setgid directory must not be in setid (would clobber an image dir): {list:?}"
+        );
+        assert!(
+            !list.iter().any(|s| s == "/opt"),
+            "parent directory never appears in setid: {list:?}"
+        );
     }
 
     #[cfg(unix)]

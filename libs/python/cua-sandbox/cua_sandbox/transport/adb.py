@@ -27,6 +27,18 @@ from cua_sandbox.transport.base import Transport
 _START_SERVER_TIMEOUT = 30
 
 
+def _png_to_jpeg(png: bytes, quality: int) -> bytes:
+    """Blocks for tens of milliseconds, so not for the event loop."""
+    from io import BytesIO
+
+    from PIL import Image as PILImage
+
+    img = PILImage.open(BytesIO(png)).convert("RGB")
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=quality, optimize=True)
+    return buf.getvalue()
+
+
 class ADBTransport(Transport):
     """Transport backed by ADB (Android Debug Bridge)."""
 
@@ -66,11 +78,13 @@ class ADBTransport(Transport):
             env["ANDROID_SDK_ROOT"] = self._sdk_root
         return env
 
-    def _adb_cmd(self, *args: str, timeout: float = 15) -> subprocess.CompletedProcess:
+    def _adb_cmd(self, *args: str, timeout: Optional[float] = 15) -> subprocess.CompletedProcess:
         assert self._adb is not None, "Transport not connected"
         return run_adb([self._adb, "-s", self._serial, *args], timeout=timeout, env=self._env())
 
-    async def _adb_cmd_async(self, *args: str, timeout: float = 15) -> subprocess.CompletedProcess:
+    async def _adb_cmd_async(
+        self, *args: str, timeout: Optional[float] = 15
+    ) -> subprocess.CompletedProcess:
         """Run _adb_cmd in a thread executor so the event loop stays responsive."""
         return await asyncio.to_thread(self._adb_cmd, *args, timeout=timeout)
 
@@ -184,14 +198,7 @@ class ADBTransport(Transport):
             raise RuntimeError(f"ADB screenshot failed: {result.stderr.decode(errors='replace')}")
 
         if format.lower() in ("jpeg", "jpg"):
-            from io import BytesIO
-
-            from PIL import Image as PILImage
-
-            img = PILImage.open(BytesIO(result.stdout)).convert("RGB")
-            buf = BytesIO()
-            img.save(buf, format="JPEG", quality=quality, optimize=True)
-            return buf.getvalue()
+            return await asyncio.to_thread(_png_to_jpeg, result.stdout, quality)
 
         return result.stdout
 
